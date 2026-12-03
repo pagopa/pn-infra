@@ -1,0 +1,23 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: CloudWatch dashboard for the direct consumers of the CORE CDC stream
+Transform: CdcConsumerDashboardTransform
+
+Parameters:
+  ProjectName:
+    Type: String
+  CdcKinesisSourceStreamArn:
+    Type: String
+  PostDeployRunId:
+    Type: String
+    Description: Unique identifier of the PostDeploy run that generated the dashboard
+
+Resources:
+  CdcConsumerDashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub "${ProjectName}-cdc-consumers"
+      DashboardBody: '{"widgets":[]}'
+
+Outputs:
+  PostDeployRunId:
+    Value: !Ref PostDeployRunId

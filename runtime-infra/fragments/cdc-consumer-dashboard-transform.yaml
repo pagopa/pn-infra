@@ -1,0 +1,160 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Generate CloudWatch widgets for CORE CDC stream consumers during deployment
+
+Resources:
+  CdcConsumerDashboardMacro:
+    Type: AWS::CloudFormation::Macro
+    Properties:
+      Name: CdcConsumerDashboardTransform
+      FunctionName: !GetAtt CdcConsumerDashboardFunction.Arn
+
+  CdcConsumerDashboardFunctionLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/lambda/pn-cdc-consumer-dashboard-transform
+      RetentionInDays: 14
+
+  CdcConsumerDashboardRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: CdcConsumerDashboardDiscovery
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !GetAtt CdcConsumerDashboardFunctionLogGroup.Arn
+              - Effect: Allow
+                Action:
+                  - lambda:ListEventSourceMappings
+                  - firehose:ListDeliveryStreams
+                Resource: "*"
+              - Effect: Allow
+                Action: firehose:DescribeDeliveryStream
+                Resource: !Sub "arn:${AWS::Partition}:firehose:${AWS::Region}:${AWS::AccountId}:deliverystream/*"
+
+  CdcConsumerDashboardFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: pn-cdc-consumer-dashboard-transform
+      Runtime: python3.12
+      Handler: index.lambda_handler
+      Timeout: 60
+      Role: !GetAtt CdcConsumerDashboardRole.Arn
+      Code:
+        ZipFile: |
+          import json
+          from collections import Counter
+
+          import boto3
+
+
+          def list_mappings(client, stream_arn):
+              pages = client.get_paginator("list_event_source_mappings")
+              return sorted(
+                  (mapping["FunctionArn"].split(":function:", 1)[1], mapping["UUID"])
+                  for page in pages.paginate(EventSourceArn=stream_arn)
+                  for mapping in page["EventSourceMappings"]
+                  if mapping["State"] == "Enabled" and mapping["EventSourceArn"] == stream_arn
+              )
+
+
+          def list_firehoses(client, stream_arn):
+              params = {"DeliveryStreamType": "KinesisStreamAsSource"}
+              names = set()
+              while True:
+                  page = client.list_delivery_streams(**params)
+                  page_names = page["DeliveryStreamNames"]
+                  for name in page_names:
+                      stream = client.describe_delivery_stream(
+                          DeliveryStreamName=name
+                      )["DeliveryStreamDescription"]
+                      source = stream.get("Source", {}).get("KinesisStreamSourceDescription", {})
+                      if stream["DeliveryStreamStatus"] == "ACTIVE" and source.get("KinesisStreamARN") == stream_arn:
+                          names.add(name)
+                  if not page["HasMoreDeliveryStreams"]:
+                      return sorted(names)
+                  if not page_names or page_names[-1] == params.get("ExclusiveStartDeliveryStreamName"):
+                      raise ValueError("Firehose listing did not advance")
+                  params["ExclusiveStartDeliveryStreamName"] = page_names[-1]
+
+
+          def widget(title, region, y, metrics):
+              return {
+                  "type": "metric",
+                  "x": 0,
+                  "y": y,
+                  "width": 24,
+                  "height": 6,
+                  "properties": {
+                      "title": title,
+                      "region": region,
+                      "view": "timeSeries",
+                      "stat": "Maximum",
+                      "period": 60,
+                      "metrics": metrics,
+                  },
+              }
+
+
+          def lambda_handler(event, context):
+              region = event["region"]
+              stream_arn = event["templateParameterValues"]["CdcKinesisSourceStreamArn"]
+              arn = stream_arn.split(":", 5)
+              if len(arn) != 6 or arn[2:5] != ["kinesis", region, event["accountId"]] or not arn[5].startswith("stream/"):
+                  raise ValueError("Expected a Kinesis stream ARN in the deployment account and region")
+
+              mappings = list_mappings(boto3.client("lambda", region_name=region), stream_arn)
+              firehoses = list_firehoses(boto3.client("firehose", region_name=region), stream_arn)
+              widgets = []
+              labels = Counter(name for name, _ in mappings)
+              if mappings:
+                  widgets.append(widget("CDC Lambda IteratorAge (ms)", region, 0, [
+                      ["AWS/Lambda", "IteratorAge", "EventSourceMappingUUID", uuid,
+                       {"label": name if labels[name] == 1 else f"{name} ({uuid})"}]
+                      for name, uuid in mappings
+                  ]))
+              if firehoses:
+                  widgets.append(widget("CDC Firehose lag (ms)", region, 6 if mappings else 0, [
+                      ["AWS/Firehose", "KinesisMillisBehindLatest", "DeliveryStreamName", name,
+                       {"label": name}]
+                      for name in firehoses
+                  ]))
+              if not widgets:
+                  widgets.append({
+                      "type": "text",
+                      "x": 0,
+                      "y": 0,
+                      "width": 24,
+                      "height": 3,
+                      "properties": {"markdown": "No enabled Lambda mappings or active Firehose consumers were found for this CDC stream."},
+                  })
+
+              fragment = event["fragment"]
+              fragment["Resources"]["CdcConsumerDashboard"]["Properties"]["DashboardBody"] = json.dumps(
+                  {"widgets": widgets}, separators=(",", ":")
+              )
+              return {
+                  "requestId": event["requestId"],
+                  "status": "success",
+                  "fragment": fragment,
+              }
+
+  CdcConsumerDashboardFunctionPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !GetAtt CdcConsumerDashboardFunction.Arn
+      Principal: cloudformation.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+      SourceArn: !Sub "arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/pn-cdc-consumer-dashboard-*/*"
