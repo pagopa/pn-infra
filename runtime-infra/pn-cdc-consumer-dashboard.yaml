@@ -1,12 +1,12 @@
 AWSTemplateFormatVersion: "2010-09-09"
-Description: CloudWatch dashboard for the direct consumers of the CORE CDC stream
+Description: CloudWatch dashboard for direct consumers of selected CORE Kinesis streams
 Transform: CdcConsumerDashboardTransform
 
 Parameters:
-  ProjectName:
-    Type: String
-  CdcKinesisSourceStreamArn:
-    Type: String
+  MonitoredKinesisStreamNames:
+    Type: CommaDelimitedList
+    AllowedPattern: '[A-Za-z0-9_.-]{1,128}'
+    Description: Names of streams to monitor in this account and region
   PostDeployRunId:
     Type: String
     Description: Unique identifier of the PostDeploy run that generated the dashboard
@@ -15,7 +15,7 @@ Resources:
   CdcConsumerDashboard:
     Type: AWS::CloudWatch::Dashboard
     Properties:
-      DashboardName: !Sub "${ProjectName}-cdc-consumers"
+      DashboardName: pn-KinesisStreamConsumerHealth
       DashboardBody: '{"widgets":[]}'
 
 Outputs:

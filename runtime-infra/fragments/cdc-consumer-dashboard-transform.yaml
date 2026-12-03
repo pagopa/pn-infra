@@ -1,5 +1,5 @@
 AWSTemplateFormatVersion: "2010-09-09"
-Description: Generate CloudWatch widgets for CORE CDC stream consumers during deployment
+Description: Generate CloudWatch widgets for CORE Kinesis stream consumers during deployment
 
 Resources:
   CdcConsumerDashboardMacro:
@@ -51,9 +51,14 @@ Resources:
       Handler: index.lambda_handler
       Timeout: 60
       Role: !GetAtt CdcConsumerDashboardRole.Arn
+      Environment:
+        Variables:
+          AWS_PARTITION: !Ref AWS::Partition
       Code:
         ZipFile: |
           import json
+          import os
+          import re
           from collections import Counter
 
           import boto3
@@ -69,9 +74,9 @@ Resources:
               )
 
 
-          def list_firehoses(client, stream_arn):
+          def list_firehoses(client, stream_arns):
               params = {"DeliveryStreamType": "KinesisStreamAsSource"}
-              names = set()
+              names_by_stream = {arn: set() for arn in stream_arns}
               while True:
                   page = client.list_delivery_streams(**params)
                   page_names = page["DeliveryStreamNames"]
@@ -80,10 +85,11 @@ Resources:
                           DeliveryStreamName=name
                       )["DeliveryStreamDescription"]
                       source = stream.get("Source", {}).get("KinesisStreamSourceDescription", {})
-                      if stream["DeliveryStreamStatus"] == "ACTIVE" and source.get("KinesisStreamARN") == stream_arn:
-                          names.add(name)
+                      source_arn = source.get("KinesisStreamARN")
+                      if stream["DeliveryStreamStatus"] == "ACTIVE" and source_arn in names_by_stream:
+                          names_by_stream[source_arn].add(name)
                   if not page["HasMoreDeliveryStreams"]:
-                      return sorted(names)
+                      return names_by_stream
                   if not page_names or page_names[-1] == params.get("ExclusiveStartDeliveryStreamName"):
                       raise ValueError("Firehose listing did not advance")
                   params["ExclusiveStartDeliveryStreamName"] = page_names[-1]
@@ -109,36 +115,50 @@ Resources:
 
           def lambda_handler(event, context):
               region = event["region"]
-              stream_arn = event["templateParameterValues"]["CdcKinesisSourceStreamArn"]
-              arn = stream_arn.split(":", 5)
-              if len(arn) != 6 or arn[2:5] != ["kinesis", region, event["accountId"]] or not arn[5].startswith("stream/"):
-                  raise ValueError("Expected a Kinesis stream ARN in the deployment account and region")
+              account = event["accountId"]
+              partition = os.environ["AWS_PARTITION"]
+              names = event["templateParameterValues"]["MonitoredKinesisStreamNames"]
+              if isinstance(names, str):
+                  names = names.split(",")
+              names = list(dict.fromkeys(name.strip() for name in names))
+              if not names or any(not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", name) for name in names):
+                  raise ValueError("MonitoredKinesisStreamNames must contain valid Kinesis stream names")
 
-              mappings = list_mappings(boto3.client("lambda", region_name=region), stream_arn)
-              firehoses = list_firehoses(boto3.client("firehose", region_name=region), stream_arn)
+              stream_arns = {name: f"arn:{partition}:kinesis:{region}:{account}:stream/{name}" for name in names}
+              lambda_client = boto3.client("lambda", region_name=region)
+              firehoses_by_stream = list_firehoses(boto3.client("firehose", region_name=region), stream_arns.values())
               widgets = []
-              labels = Counter(name for name, _ in mappings)
-              if mappings:
-                  widgets.append(widget("CDC Lambda IteratorAge (ms)", region, 0, [
-                      ["AWS/Lambda", "IteratorAge", "EventSourceMappingUUID", uuid,
-                       {"label": name if labels[name] == 1 else f"{name} ({uuid})"}]
-                      for name, uuid in mappings
-                  ]))
-              if firehoses:
-                  widgets.append(widget("CDC Firehose lag (ms)", region, 6 if mappings else 0, [
-                      ["AWS/Firehose", "KinesisMillisBehindLatest", "DeliveryStreamName", name,
-                       {"label": name}]
-                      for name in firehoses
-                  ]))
-              if not widgets:
+              y = 0
+              for stream_name, stream_arn in stream_arns.items():
+                  mappings = list_mappings(lambda_client, stream_arn)
+                  firehoses = sorted(firehoses_by_stream[stream_arn])
+                  heading = f"## {stream_name}"
+                  if not mappings and not firehoses:
+                      heading += "\nNo enabled Lambda mappings or active Firehose consumers found."
                   widgets.append({
                       "type": "text",
                       "x": 0,
-                      "y": 0,
+                      "y": y,
                       "width": 24,
-                      "height": 3,
-                      "properties": {"markdown": "No enabled Lambda mappings or active Firehose consumers were found for this CDC stream."},
+                      "height": 2,
+                      "properties": {"markdown": heading},
                   })
+                  y += 2
+                  labels = Counter(name for name, _ in mappings)
+                  if mappings:
+                      widgets.append(widget(f"{stream_name}: Lambda IteratorAge (ms)", region, y, [
+                          ["AWS/Lambda", "IteratorAge", "EventSourceMappingUUID", uuid,
+                           {"label": name if labels[name] == 1 else f"{name} ({uuid})"}]
+                          for name, uuid in mappings
+                      ]))
+                      y += 6
+                  if firehoses:
+                      widgets.append(widget(f"{stream_name}: Firehose lag (ms)", region, y, [
+                          ["AWS/Firehose", "KinesisMillisBehindLatest", "DeliveryStreamName", name,
+                           {"label": name}]
+                          for name in firehoses
+                      ]))
+                      y += 6
 
               fragment = event["fragment"]
               fragment["Resources"]["CdcConsumerDashboard"]["Properties"]["DashboardBody"] = json.dumps(
