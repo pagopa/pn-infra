@@ -1,0 +1,222 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Generate CloudWatch widgets for CORE Kinesis stream consumers during deployment
+
+Resources:
+  CdcConsumerDashboardMacro:
+    Type: AWS::CloudFormation::Macro
+    Properties:
+      Name: CdcConsumerDashboardTransform
+      FunctionName: !GetAtt CdcConsumerDashboardFunction.Arn
+
+  CdcConsumerDashboardFunctionLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/lambda/pn-cdc-consumer-dashboard-transform
+      RetentionInDays: 14
+
+  CdcConsumerDashboardRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: CdcConsumerDashboardDiscovery
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !GetAtt CdcConsumerDashboardFunctionLogGroup.Arn
+              - Effect: Allow
+                Action:
+                  - lambda:ListEventSourceMappings
+                  - firehose:ListDeliveryStreams
+                  - cloudwatch:DescribeAlarms
+                Resource: "*"
+              - Effect: Allow
+                Action: firehose:DescribeDeliveryStream
+                Resource: !Sub "arn:${AWS::Partition}:firehose:${AWS::Region}:${AWS::AccountId}:deliverystream/*"
+
+  CdcConsumerDashboardFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: pn-cdc-consumer-dashboard-transform
+      Runtime: python3.12
+      Handler: index.lambda_handler
+      Timeout: 60
+      Role: !GetAtt CdcConsumerDashboardRole.Arn
+      Environment:
+        Variables:
+          AWS_PARTITION: !Ref AWS::Partition
+      Code:
+        ZipFile: |
+          import json
+          import os
+          import re
+          from collections import Counter
+
+          import boto3
+
+
+          def list_mappings(client, stream_arn):
+              pages = client.get_paginator("list_event_source_mappings")
+              return sorted(
+                  (mapping["FunctionArn"].split(":function:", 1)[1], mapping["UUID"])
+                  for page in pages.paginate(EventSourceArn=stream_arn)
+                  for mapping in page["EventSourceMappings"]
+                  if mapping["State"] == "Enabled" and mapping["EventSourceArn"] == stream_arn
+              )
+
+
+          def list_firehoses(client, stream_arns):
+              params = {"DeliveryStreamType": "KinesisStreamAsSource"}
+              names_by_stream = {arn: set() for arn in stream_arns}
+              while True:
+                  page = client.list_delivery_streams(**params)
+                  page_names = page["DeliveryStreamNames"]
+                  for name in page_names:
+                      stream = client.describe_delivery_stream(
+                          DeliveryStreamName=name
+                      )["DeliveryStreamDescription"]
+                      source = stream.get("Source", {}).get("KinesisStreamSourceDescription", {})
+                      source_arn = source.get("KinesisStreamARN")
+                      if stream["DeliveryStreamStatus"] == "ACTIVE" and source_arn in names_by_stream:
+                          names_by_stream[source_arn].add(name)
+                  if not page["HasMoreDeliveryStreams"]:
+                      return names_by_stream
+                  if not page_names or page_names[-1] == params.get("ExclusiveStartDeliveryStreamName"):
+                      raise ValueError("Firehose listing did not advance")
+                  params["ExclusiveStartDeliveryStreamName"] = page_names[-1]
+
+
+          def widget(title, region, x, y, metric):
+              return {
+                  "type": "metric",
+                  "x": x,
+                  "y": y,
+                  "width": 8,
+                  "height": 6,
+                  "properties": {
+                      "title": title,
+                      "region": region,
+                      "view": "timeSeries",
+                      "stat": "Maximum",
+                      "period": 60,
+                      "metrics": [metric],
+                  },
+              }
+
+
+          def alarm_widgets(client, metrics):
+              if not metrics:
+                  return []
+              alarms = set()
+              for page in client.get_paginator("describe_alarms").paginate(AlarmTypes=["MetricAlarm"]):
+                  for alarm in page["MetricAlarms"]:
+                      dimensions = frozenset((d["Name"], d["Value"]) for d in alarm.get("Dimensions", []))
+                      key = (alarm.get("Namespace"), alarm.get("MetricName"), dimensions)
+                      if key in metrics:
+                          alarms.add(alarm["AlarmArn"])
+
+              arns = sorted(alarms)
+              return [
+                  {
+                      "type": "alarm",
+                      "x": 0,
+                      "y": index // 20 * 6,
+                      "width": 24,
+                      "height": 6,
+                      "properties": {
+                          "title": "Kinesis consumer lag alarms",
+                          "alarms": arns[index:index + 20],
+                      },
+                  }
+                  for index in range(0, len(arns), 20)
+              ]
+
+
+          def lambda_handler(event, context):
+              region = event["region"]
+              account = event["accountId"]
+              partition = os.environ["AWS_PARTITION"]
+              names = event["templateParameterValues"]["MonitoredKinesisStreamNames"]
+              if isinstance(names, str):
+                  names = names.split(",")
+              names = list(dict.fromkeys(name.strip() for name in names))
+              if not names or any(not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", name) for name in names):
+                  raise ValueError("MonitoredKinesisStreamNames must contain valid Kinesis stream names")
+
+              stream_arns = {name: f"arn:{partition}:kinesis:{region}:{account}:stream/{name}" for name in names}
+              lambda_client = boto3.client("lambda", region_name=region)
+              firehoses_by_stream = list_firehoses(boto3.client("firehose", region_name=region), stream_arns.values())
+              widgets = []
+              alarm_metrics = set()
+              y = 0
+              for stream_name, stream_arn in stream_arns.items():
+                  mappings = list_mappings(lambda_client, stream_arn)
+                  firehoses = sorted(firehoses_by_stream[stream_arn])
+                  heading = f"## {stream_name}"
+                  if not mappings and not firehoses:
+                      heading += "\nNo enabled Lambda mappings or active Firehose consumers found."
+                  widgets.append({
+                      "type": "text",
+                      "x": 0,
+                      "y": y,
+                      "width": 24,
+                      "height": 2,
+                      "properties": {"markdown": heading},
+                  })
+                  y += 2
+                  labels = Counter(name for name, _ in mappings)
+                  series = []
+                  for name, uuid in mappings:
+                      label = name if labels[name] == 1 else f"{name} ({uuid})"
+                      series.append((f"{label}: IteratorAge (ms)", [
+                          "AWS/Lambda", "IteratorAge", "EventSourceMappingUUID", uuid
+                      ]))
+                  for name in firehoses:
+                      series.append((f"{name}: Firehose lag (ms)", [
+                          "AWS/Firehose", "KinesisMillisBehindLatest", "DeliveryStreamName", name
+                      ]))
+                  for index, (title, metric) in enumerate(series):
+                      row, column = divmod(index, 3)
+                      widgets.append(widget(title, region, column * 8, y + row * 6, metric))
+                      namespace, metric_name, dimension, value = metric
+                      alarm_metrics.add((namespace, metric_name, frozenset({(dimension, value)})))
+                  y += ((len(series) + 2) // 3) * 6
+
+                  for name, _ in mappings:
+                      function = name.split(":", 1)[0]
+                      alarm_metrics.add(("AWS/Lambda", "IteratorAge", frozenset({("FunctionName", function)})))
+                      alarm_metrics.add(("AWS/Lambda", "IteratorAge", frozenset({
+                          ("FunctionName", function), ("Resource", name)
+                      })))
+
+              status_widgets = alarm_widgets(boto3.client("cloudwatch", region_name=region), alarm_metrics)
+              for item in widgets:
+                  item["y"] += len(status_widgets) * 6
+              fragment = event["fragment"]
+              fragment["Resources"]["CdcConsumerDashboard"]["Properties"]["DashboardBody"] = json.dumps(
+                  {"widgets": status_widgets + widgets}, separators=(",", ":")
+              )
+              return {
+                  "requestId": event["requestId"],
+                  "status": "success",
+                  "fragment": fragment,
+              }
+
+  CdcConsumerDashboardFunctionPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !GetAtt CdcConsumerDashboardFunction.Arn
+      Principal: cloudformation.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+      SourceArn: !Sub "arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/pn-cdc-consumer-dashboard-*/*"
