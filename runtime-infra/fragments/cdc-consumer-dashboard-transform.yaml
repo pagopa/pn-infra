@@ -95,12 +95,12 @@ Resources:
                   params["ExclusiveStartDeliveryStreamName"] = page_names[-1]
 
 
-          def widget(title, region, y, metrics):
+          def widget(title, region, x, y, metric):
               return {
                   "type": "metric",
-                  "x": 0,
+                  "x": x,
                   "y": y,
-                  "width": 24,
+                  "width": 8,
                   "height": 6,
                   "properties": {
                       "title": title,
@@ -108,7 +108,7 @@ Resources:
                       "view": "timeSeries",
                       "stat": "Maximum",
                       "period": 60,
-                      "metrics": metrics,
+                      "metrics": [metric],
                   },
               }
 
@@ -145,20 +145,20 @@ Resources:
                   })
                   y += 2
                   labels = Counter(name for name, _ in mappings)
-                  if mappings:
-                      widgets.append(widget(f"{stream_name}: Lambda IteratorAge (ms)", region, y, [
-                          ["AWS/Lambda", "IteratorAge", "EventSourceMappingUUID", uuid,
-                           {"label": name if labels[name] == 1 else f"{name} ({uuid})"}]
-                          for name, uuid in mappings
+                  series = []
+                  for name, uuid in mappings:
+                      label = name if labels[name] == 1 else f"{name} ({uuid})"
+                      series.append((f"{label}: IteratorAge (ms)", [
+                          "AWS/Lambda", "IteratorAge", "EventSourceMappingUUID", uuid
                       ]))
-                      y += 6
-                  if firehoses:
-                      widgets.append(widget(f"{stream_name}: Firehose lag (ms)", region, y, [
-                          ["AWS/Firehose", "KinesisMillisBehindLatest", "DeliveryStreamName", name,
-                           {"label": name}]
-                          for name in firehoses
+                  for name in firehoses:
+                      series.append((f"{name}: Firehose lag (ms)", [
+                          "AWS/Firehose", "KinesisMillisBehindLatest", "DeliveryStreamName", name
                       ]))
-                      y += 6
+                  for index, (title, metric) in enumerate(series):
+                      row, column = divmod(index, 3)
+                      widgets.append(widget(title, region, column * 8, y + row * 6, metric))
+                  y += ((len(series) + 2) // 3) * 6
 
               fragment = event["fragment"]
               fragment["Resources"]["CdcConsumerDashboard"]["Properties"]["DashboardBody"] = json.dumps(
