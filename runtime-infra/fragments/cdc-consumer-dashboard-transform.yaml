@@ -38,6 +38,7 @@ Resources:
                 Action:
                   - lambda:ListEventSourceMappings
                   - firehose:ListDeliveryStreams
+                  - cloudwatch:DescribeAlarms
                 Resource: "*"
               - Effect: Allow
                 Action: firehose:DescribeDeliveryStream
@@ -113,6 +114,34 @@ Resources:
               }
 
 
+          def alarm_widgets(client, metrics):
+              if not metrics:
+                  return []
+              alarms = set()
+              for page in client.get_paginator("describe_alarms").paginate(AlarmTypes=["MetricAlarm"]):
+                  for alarm in page["MetricAlarms"]:
+                      dimensions = frozenset((d["Name"], d["Value"]) for d in alarm.get("Dimensions", []))
+                      key = (alarm.get("Namespace"), alarm.get("MetricName"), dimensions)
+                      if key in metrics:
+                          alarms.add(alarm["AlarmArn"])
+
+              arns = sorted(alarms)
+              return [
+                  {
+                      "type": "alarm",
+                      "x": 0,
+                      "y": index // 20 * 6,
+                      "width": 24,
+                      "height": 6,
+                      "properties": {
+                          "title": "Kinesis consumer lag alarms",
+                          "alarms": arns[index:index + 20],
+                      },
+                  }
+                  for index in range(0, len(arns), 20)
+              ]
+
+
           def lambda_handler(event, context):
               region = event["region"]
               account = event["accountId"]
@@ -128,6 +157,7 @@ Resources:
               lambda_client = boto3.client("lambda", region_name=region)
               firehoses_by_stream = list_firehoses(boto3.client("firehose", region_name=region), stream_arns.values())
               widgets = []
+              alarm_metrics = set()
               y = 0
               for stream_name, stream_arn in stream_arns.items():
                   mappings = list_mappings(lambda_client, stream_arn)
@@ -158,11 +188,23 @@ Resources:
                   for index, (title, metric) in enumerate(series):
                       row, column = divmod(index, 3)
                       widgets.append(widget(title, region, column * 8, y + row * 6, metric))
+                      namespace, metric_name, dimension, value = metric
+                      alarm_metrics.add((namespace, metric_name, frozenset({(dimension, value)})))
                   y += ((len(series) + 2) // 3) * 6
 
+                  for name, _ in mappings:
+                      function = name.split(":", 1)[0]
+                      alarm_metrics.add(("AWS/Lambda", "IteratorAge", frozenset({("FunctionName", function)})))
+                      alarm_metrics.add(("AWS/Lambda", "IteratorAge", frozenset({
+                          ("FunctionName", function), ("Resource", name)
+                      })))
+
+              status_widgets = alarm_widgets(boto3.client("cloudwatch", region_name=region), alarm_metrics)
+              for item in widgets:
+                  item["y"] += len(status_widgets) * 6
               fragment = event["fragment"]
               fragment["Resources"]["CdcConsumerDashboard"]["Properties"]["DashboardBody"] = json.dumps(
-                  {"widgets": widgets}, separators=(",", ":")
+                  {"widgets": status_widgets + widgets}, separators=(",", ":")
               )
               return {
                   "requestId": event["requestId"],
