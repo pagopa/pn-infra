@@ -81,6 +81,28 @@ Parameters:
     Default: ""
     Description: Version of pn-metrics used to build the Data Quality configuration Layer
 
+  EnableCdcFirehoseLagAlarms:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+
+  CdcFirehoseLagThresholdMillis:
+    Type: Number
+    Default: 3600000
+
+  CdcFirehoseLagPeriodSeconds:
+    Type: Number
+    Default: 60
+
+  CdcFirehoseLagEvaluationPeriods:
+    Type: Number
+    Default: 30
+
+  CdcFirehoseLagTreatMissingData:
+    Type: String
+    Default: notBreaching
+    AllowedValues: [breaching, notBreaching, ignore, missing]
+
 Conditions:
   ExportLogs: !Not [ !Equals [ !Ref LogsBucketName, '' ] ]
 
@@ -91,6 +113,15 @@ Conditions:
   CreatePreprocessingFirehose: !And
     - !Condition ExportLogs
     - !Condition IsPreprocessingEnabled
+
+  CreateCdcFirehoseLagAlarm: !And
+    - !Condition ExportLogs
+    - !Condition IsCdcStream
+    - !Equals [!Ref EnableCdcFirehoseLagAlarms, 'true']
+
+  CreateCdcPreprocessingFirehoseLagAlarm: !And
+    - !Condition CreateCdcFirehoseLagAlarm
+    - !Condition CreatePreprocessingFirehose
   
 Resources:
 
@@ -446,6 +477,32 @@ Resources:
       Period: 60
       Statistic: Sum
       Threshold: 1
+
+  CdcFirehoseLagAlarm:
+    Type: AWS::CloudFormation::Stack
+    Condition: CreateCdcFirehoseLagAlarm
+    Properties:
+      TemplateURL: !Sub "${TemplateBucketBaseUrl}/fragments/firehose-lag-alarm.yaml"
+      Parameters:
+        DeliveryStreamName: !Ref LogsKinesisDeliveryStreamPartitioned
+        AlarmSNSTopicArn: !Ref AlarmSNSTopicArn
+        LagThresholdMillis: !Ref CdcFirehoseLagThresholdMillis
+        PeriodSeconds: !Ref CdcFirehoseLagPeriodSeconds
+        EvaluationPeriods: !Ref CdcFirehoseLagEvaluationPeriods
+        TreatMissingData: !Ref CdcFirehoseLagTreatMissingData
+
+  CdcPreprocessingFirehoseLagAlarm:
+    Type: AWS::CloudFormation::Stack
+    Condition: CreateCdcPreprocessingFirehoseLagAlarm
+    Properties:
+      TemplateURL: !Sub "${TemplateBucketBaseUrl}/fragments/firehose-lag-alarm.yaml"
+      Parameters:
+        DeliveryStreamName: !Ref PreprocessingLogsKinesisDeliveryStreamPartitioned
+        AlarmSNSTopicArn: !Ref AlarmSNSTopicArn
+        LagThresholdMillis: !Ref CdcFirehoseLagThresholdMillis
+        PeriodSeconds: !Ref CdcFirehoseLagPeriodSeconds
+        EvaluationPeriods: !Ref CdcFirehoseLagEvaluationPeriods
+        TreatMissingData: !Ref CdcFirehoseLagTreatMissingData
 
 Outputs:
   DeliveryStreamErrorLogsMetricAlarmArn:
