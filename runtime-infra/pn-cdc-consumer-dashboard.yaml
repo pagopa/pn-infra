@@ -1,0 +1,23 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: CloudWatch dashboard for direct consumers of selected Kinesis streams in this account
+Transform: CdcConsumerDashboardTransform
+
+Parameters:
+  MonitoredKinesisStreamNames:
+    Type: CommaDelimitedList
+    AllowedPattern: '[A-Za-z0-9_.-]{1,128}'
+    Description: Names of streams to monitor in this account and region
+  PostDeployRunId:
+    Type: String
+    Description: Unique identifier of the PostDeploy run that generated the dashboard
+
+Resources:
+  CdcConsumerDashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: pn-KinesisStreamConsumerHealth
+      DashboardBody: '{"widgets":[]}'
+
+Outputs:
+  PostDeployRunId:
+    Value: !Ref PostDeployRunId
