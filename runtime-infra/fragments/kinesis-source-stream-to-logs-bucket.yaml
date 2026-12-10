@@ -81,14 +81,14 @@ Parameters:
     Default: ""
     Description: Version of pn-metrics used to build the Data Quality configuration Layer
 
-  EnableCdcFirehoseLagAlarms:
+  DeploymentDomain:
     Type: String
-    Default: 'false'
-    AllowedValues: ['true', 'false']
+    Default: CONFINFO
+    AllowedValues: [CORE, CONFINFO]
 
   CdcFirehoseLagThresholdMillis:
     Type: Number
-    Default: 3600000
+    Default: 7200000
 
   CdcFirehoseLagPeriodSeconds:
     Type: Number
@@ -96,7 +96,7 @@ Parameters:
 
   CdcFirehoseLagEvaluationPeriods:
     Type: Number
-    Default: 30
+    Default: 1
 
   CdcFirehoseLagTreatMissingData:
     Type: String
@@ -117,7 +117,7 @@ Conditions:
   CreateCdcFirehoseLagAlarm: !And
     - !Condition ExportLogs
     - !Condition IsCdcStream
-    - !Equals [!Ref EnableCdcFirehoseLagAlarms, 'true']
+    - !Equals [!Ref DeploymentDomain, CORE]
 
   CreateCdcPreprocessingFirehoseLagAlarm: !And
     - !Condition CreateCdcFirehoseLagAlarm

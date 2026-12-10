@@ -128,22 +128,17 @@ Parameters:
   EnvironmentType:
     Type: String
 
-  EnableCdcFirehoseLagAlarms:
-    Type: String
-    Default: 'false'
-    AllowedValues: ['true', 'false']
-
-  CdcFirehoseLagThresholdMillis:
+  CdcFirehoseLagAlarmThresholdMillis:
     Type: Number
-    Default: 3600000
+    Default: 7200000
 
   CdcFirehoseLagPeriodSeconds:
     Type: Number
     Default: 60
 
-  CdcFirehoseLagEvaluationPeriods:
+  CdcFirehoseLagAlarmEvaluationPeriods:
     Type: Number
-    Default: 30
+    Default: 1
 
   CdcFirehoseLagTreatMissingData:
     Type: String
@@ -214,10 +209,10 @@ Resources:
         StreamNamePrefix: 'cdcTos3'
         AlarmSNSTopicArn: !Ref AlarmSNSTopicArn
         StreamContent: DYNAMO_CDC
-        EnableCdcFirehoseLagAlarms: !Ref EnableCdcFirehoseLagAlarms
-        CdcFirehoseLagThresholdMillis: !Ref CdcFirehoseLagThresholdMillis
+        DeploymentDomain: CORE
+        CdcFirehoseLagThresholdMillis: !Ref CdcFirehoseLagAlarmThresholdMillis
         CdcFirehoseLagPeriodSeconds: !Ref CdcFirehoseLagPeriodSeconds
-        CdcFirehoseLagEvaluationPeriods: !Ref CdcFirehoseLagEvaluationPeriods
+        CdcFirehoseLagEvaluationPeriods: !Ref CdcFirehoseLagAlarmEvaluationPeriods
         CdcFirehoseLagTreatMissingData: !Ref CdcFirehoseLagTreatMissingData
         
         PreprocessingStreamNamePrefix: !Ref PreprocessingStreamNamePrefix
