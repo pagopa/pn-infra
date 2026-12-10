@@ -7,6 +7,10 @@ Parameters:
     Type: String
     Default: pn
     Description: Base name for pn project
+
+  EnvironmentType:
+    Type: String
+    Description: Deployment environment name used by audit archive release guards
   
   TemplateBucketBaseUrl:
     Type: String
@@ -89,6 +93,77 @@ Parameters:
     Default: 14
     Description: Number of days of Default Retention ObjectLock
 
+  ### Audit log archive (immutable, Parquet, searched with Athena). Written by the
+  ### Firehose of fragments/audit-log-archive.yaml (pn-logs-export). Disabled by default:
+  ### enabled per environment through the cfg file. This stack is the only authority for
+  ### retention, Object Lock mode and data prefix: pn-logs-export receives them as outputs.
+  AuditArchiveEnabled:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: >
+      Initial provisioning or final retirement of archive storage. Never set this to false
+      to stop ingestion after creation; the reversible rollback is
+      AuditArchiveAccountPolicyEnabled=false in pn-logs-export.
+  AuditArchiveBucketPolicyEnabled:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: >
+      Manage the protective policy independently from archive storage. Must be true when
+      the archive is created and remain true until the last retained object has expired.
+  AuditArchiveObjectLockMode:
+    Type: String
+    Default: GOVERNANCE
+    AllowedValues: [GOVERNANCE]
+    Description: Object Lock mode of the audit archive default retention. This release supports GOVERNANCE only.
+  AuditArchiveRetentionCalculationMode:
+    Type: String
+    Default: CALENDAR_YEARS
+    AllowedValues: [CALENDAR_YEARS, TEST_DAYS]
+    Description: Calendar anniversaries in real environments; short day arithmetic only in sandbox
+  AuditArchiveDefaultRetentionDays:
+    Type: Number
+    Default: 731
+    AllowedValues: [1, 731]
+    Description: Audit archive default retention for AUDIT2Y; TEST_DAYS uses one day
+  AuditArchiveRetention5YDays:
+    Type: Number
+    Default: 1827
+    AllowedValues: [2, 1827]
+    Description: Day bound for AUDIT5Y; TEST_DAYS uses two days
+  AuditArchiveRetention10YDays:
+    Type: Number
+    Default: 3653
+    AllowedValues: [3, 3653]
+    Description: Day bound for AUDIT10Y and errors; TEST_DAYS uses three days
+  AuditArchiveExpire2YAfterDays:
+    Type: Number
+    Default: 737
+    AllowedValues: [2, 737]
+    Description: Lifecycle expiry of AUDIT2Y after retention
+
+  AuditArchiveExpire5YAfterDays:
+    Type: Number
+    Default: 1833
+    AllowedValues: [3, 1833]
+    Description: Lifecycle expiry of AUDIT5Y after retention
+  AuditArchiveExpire10YAfterDays:
+    Type: Number
+    Default: 3660
+    AllowedValues: [4, 3660]
+    Description: Lifecycle expiry of AUDIT10Y and errors after retention
+  AuditArchiveTransitionToGlacierIrDays:
+    Type: Number
+    Default: 0
+    MinValue: 0
+    Description: Days before transition to Glacier Instant Retrieval
+  AuditArchiveDataPrefix:
+    Type: String
+    Default: audit
+    AllowedPattern: '^[A-Za-z0-9][A-Za-z0-9._/-]*[A-Za-z0-9]$|^[A-Za-z0-9]$'
+    Description: Prefix of archive Parquet objects without a trailing slash
+
   DataLakeAccountId1:
     Type: String
     Default: '-'
@@ -150,8 +225,58 @@ Parameters:
     Default: '-'
     Description: AWS AccountId of the confidential info account in same environment
 
+Rules:
+  AuditArchivePolicyIsMandatory:
+    RuleCondition: !Equals [!Ref AuditArchiveEnabled, 'true']
+    Assertions:
+      - Assert: !Equals [!Ref AuditArchiveBucketPolicyEnabled, 'true']
+        AssertDescription: The protective audit archive bucket policy must be managed whenever storage is provisioned
+  AuditArchiveProjectNameGuard:
+    RuleCondition: !Equals [!Ref AuditArchiveEnabled, 'true']
+    Assertions:
+      - Assert: !Equals [!Ref ProjectName, pn]
+        AssertDescription: This release supports the audit archive only for ProjectName=pn
+  AuditArchiveProductionGuard:
+    RuleCondition: !And
+      - !Equals [!Ref AuditArchiveEnabled, 'true']
+      - !Equals [!Ref EnvironmentType, prod]
+    Assertions:
+      - Assert: !Equals [!Ref AuditArchiveRetentionCalculationMode, CALENDAR_YEARS]
+        AssertDescription: Production requires CALENDAR_YEARS retention
+      - Assert: !Equals [!Ref AuditArchiveObjectLockMode, GOVERNANCE]
+        AssertDescription: This release supports GOVERNANCE mode only
+  AuditArchiveRetentionInvariants:
+    RuleCondition: !Equals [!Ref AuditArchiveEnabled, 'true']
+    Assertions:
+      - Assert: !Or
+          - !And
+            - !Equals [!Ref AuditArchiveRetentionCalculationMode, TEST_DAYS]
+            - !Equals [!Ref AuditArchiveDefaultRetentionDays, '1']
+            - !Equals [!Ref AuditArchiveRetention5YDays, '2']
+            - !Equals [!Ref AuditArchiveRetention10YDays, '3']
+            - !Equals [!Ref AuditArchiveExpire2YAfterDays, '2']
+            - !Equals [!Ref AuditArchiveExpire5YAfterDays, '3']
+            - !Equals [!Ref AuditArchiveExpire10YAfterDays, '4']
+
+          - !And
+            - !Equals [!Ref AuditArchiveRetentionCalculationMode, CALENDAR_YEARS]
+            - !Equals [!Ref AuditArchiveDefaultRetentionDays, '731']
+            - !Equals [!Ref AuditArchiveRetention5YDays, '1827']
+            - !Equals [!Ref AuditArchiveRetention10YDays, '3653']
+            - !Equals [!Ref AuditArchiveExpire2YAfterDays, '737']
+            - !Equals [!Ref AuditArchiveExpire5YAfterDays, '1833']
+            - !Equals [!Ref AuditArchiveExpire10YAfterDays, '3660']
+        AssertDescription: >
+          Use the complete TEST_DAYS profile (1/2/3 retention, 2/3/4 lifecycle)
+          or CALENDAR_YEARS profile (731/1827/3653 retention,
+          737/1833/3660 lifecycle). Both enforce default < 5Y < 10Y and
+          lifecycle expiry after retention.
+
 Conditions:
   MakeBucketCondition: !Not [ !Equals [ !Ref BucketSuffix, '' ]]
+  MakeAuditArchiveCondition: !And [ !Condition MakeBucketCondition, !Equals [ !Ref AuditArchiveEnabled, 'true' ] ]
+  ManageAuditArchivePolicyCondition: !And [ !Condition MakeBucketCondition, !Equals [ !Ref AuditArchiveBucketPolicyEnabled, 'true' ] ]
+  AuditArchiveUsesCalendarYears: !Equals [!Ref AuditArchiveRetentionCalculationMode, CALENDAR_YEARS]
 
   ActivateSafeStorageCondition: !And [ !Condition MakeBucketCondition, !Condition HasConfidentialInfoAccountId]
 
@@ -330,6 +455,208 @@ Resources:
                     - !Sub "arn:${AWS::Partition}:cloudtrail:${AWS::Region}:${ConfidentialInfoAccountId}:trail/*"
                     - !Sub "arn:${AWS::Partition}:cloudtrail:${AWS::Region}:${AWS::AccountId}:trail/*"
             - !Ref AWS::NoValue
+
+  ### - Audit log archive: bucket with Object Lock, dedicated KMS key, bucket policy.
+  ###   Same pattern as LogsBucket (Object Lock, versioning, KMS, Retain). Differences:
+  ###   default retention of 2 years, lifecycle to Glacier Instant Retrieval, deletion per
+  ###   retention tier, and a bucket policy that allows writes to the Firehose role only
+  ###   and denies the Governance bypass to everyone. Written by pn-logs-export
+  ###   (fragments/audit-log-archive.yaml), which receives bucket and key as outputs.
+  ###########################################
+  AuditArchiveKmsKey:
+    Condition: MakeAuditArchiveCondition
+    Type: AWS::KMS::Key
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: Audit log archive encryption key (bucket, Firehose stream, archive log groups)
+      EnableKeyRotation: true
+      KeyPolicy:
+        Version: "2012-10-17"
+        Id: !Sub '${AWS::StackName}-audit-archive'
+        Statement:
+          - Sid: Allow data account to do everything
+            Effect: Allow
+            Principal:
+              AWS: !Sub arn:aws:iam::${AWS::AccountId}:root
+            Action:
+              - "kms:Create*"
+              - "kms:Describe*"
+              - "kms:Enable*"
+              - "kms:List*"
+              - "kms:Put*"
+              - "kms:Update*"
+              - "kms:Revoke*"
+              - "kms:Disable*"
+              - "kms:Get*"
+              - "kms:Delete*"
+              - "kms:ScheduleKeyDeletion"
+              - "kms:CancelKeyDeletion"
+              - kms:*Tag*
+              - kms:*tag*
+            Resource: "*"
+          - Sid: Allow account principals to use key for encrypt/decrypt
+            Effect: Allow
+            Principal:
+              AWS:
+                - !Sub arn:aws:iam::${AWS::AccountId}:root
+            Action:
+              - kms:Encrypt
+              - kms:Decrypt
+              - kms:ReEncrypt*
+              - kms:GenerateDataKey*
+              - kms:DescribeKey
+            Resource: "*"
+          # The Firehose error log group and the retention state machine log group are
+          # encrypted with this key (fragments/audit-log-archive.yaml).
+          - Sid: Allow CloudWatch Logs to use the key for the archive log groups
+            Effect: Allow
+            Principal:
+              Service: !Sub 'logs.${AWS::Region}.amazonaws.com'
+            Action:
+              - kms:Encrypt
+              - kms:Decrypt
+              - kms:ReEncrypt*
+              - kms:GenerateDataKey*
+              - kms:DescribeKey
+            Resource: "*"
+            Condition:
+              ArnLike:
+                'kms:EncryptionContext:aws:logs:arn': !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:*${ProjectName}-audit-archive*'
+
+  AuditArchiveKmsKeyAlias:
+    Condition: MakeAuditArchiveCondition
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: !Sub 'alias/${ProjectName}-audit-archive-${BucketSuffix}'
+      TargetKeyId: !Ref AuditArchiveKmsKey
+
+  AuditArchiveBucket:
+    Condition: MakeAuditArchiveCondition
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub '${ProjectName}-audit-archive-${AWS::Region}-${AWS::AccountId}-${BucketSuffix}'
+      VersioningConfiguration:
+        Status: Enabled
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              KMSMasterKeyID: !Ref AuditArchiveKmsKey
+              SSEAlgorithm: 'aws:kms'
+            BucketKeyEnabled: true
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      ObjectLockEnabled: true
+      ObjectLockConfiguration:
+        ObjectLockEnabled: Enabled
+        Rule:
+          DefaultRetention:
+            Mode: !Ref AuditArchiveObjectLockMode
+            Days: !If [AuditArchiveUsesCalendarYears, !Ref AWS::NoValue, !Ref AuditArchiveDefaultRetentionDays]
+            Years: !If [AuditArchiveUsesCalendarYears, 2, !Ref AWS::NoValue]
+      # "Object Created" events to EventBridge: trigger of the retention state machine
+      # and of the error-prefix notification (pn-logs-export).
+      NotificationConfiguration:
+        EventBridgeConfiguration:
+          EventBridgeEnabled: true
+      # Deletion per retention tier. In a versioned bucket the expiration adds a delete
+      # marker; the locked version is removed by NoncurrentVersionExpiration, which S3
+      # applies only once the Object Lock retention has passed.
+      LifecycleConfiguration:
+        Rules:
+          - Id: AuditTransitionToGlacierIr
+            Status: Enabled
+            Transitions:
+              - StorageClass: GLACIER_IR
+                TransitionInDays: !Ref AuditArchiveTransitionToGlacierIrDays
+          - Id: DeleteAudit2Y
+            Status: Enabled
+            Prefix: !Sub '${AuditArchiveDataPrefix}/tier=AUDIT2Y/'
+            ExpirationInDays: !Ref AuditArchiveExpire2YAfterDays
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 1
+          - Id: DeleteAudit5Y
+            Status: Enabled
+            Prefix: !Sub '${AuditArchiveDataPrefix}/tier=AUDIT5Y/'
+            ExpirationInDays: !Ref AuditArchiveExpire5YAfterDays
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 1
+          - Id: DeleteAudit10Y
+            Status: Enabled
+            Prefix: !Sub '${AuditArchiveDataPrefix}/tier=AUDIT10Y/'
+            ExpirationInDays: !Ref AuditArchiveExpire10YAfterDays
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 1
+          - Id: DeleteAuditErrorsAs10Y
+            Status: Enabled
+            Prefix: 'errors/'
+            ExpirationInDays: !Ref AuditArchiveExpire10YAfterDays
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 1
+          - Id: AuditHousekeeping
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+            ExpiredObjectDeleteMarker: true
+
+  # Protective controls remain separate from the ingestion rollback. Account-level
+  # ingestion is stopped only with AuditArchiveAccountPolicyEnabled=false in
+  # pn-logs-export. This policy remains managed until explicit final retirement.
+  # It denies Governance bypass, permits PutObject only to Firehose, denies object
+  # deletion to every principal, and requires TLS. Privileged account administrators
+  # can still change control-plane policy or KMS state; the KMS continuity monitor is
+  # below in this stack and external guardrails remain a PagoPA decision.
+  AuditArchiveBucketPolicy:
+    Condition: ManageAuditArchivePolicyCondition
+    Type: AWS::S3::BucketPolicy
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Bucket: !If
+        - MakeAuditArchiveCondition
+        - !Ref AuditArchiveBucket
+        - !Sub '${ProjectName}-audit-archive-${AWS::Region}-${AWS::AccountId}-${BucketSuffix}'
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyBypassGovernanceRetention
+            Effect: Deny
+            Principal: '*'
+            Action: s3:BypassGovernanceRetention
+            Resource: !Sub 'arn:${AWS::Partition}:s3:::${ProjectName}-audit-archive-${AWS::Region}-${AWS::AccountId}-${BucketSuffix}/*'
+          - Sid: DenyWritesExceptFirehose
+            Effect: Deny
+            Principal: '*'
+            Action: s3:PutObject
+            Resource: !Sub 'arn:${AWS::Partition}:s3:::${ProjectName}-audit-archive-${AWS::Region}-${AWS::AccountId}-${BucketSuffix}/*'
+            Condition:
+              ArnNotLike:
+                'aws:PrincipalArn': !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ProjectName}-audit-archive-firehose-role'
+          - Sid: DenyDeletes
+            Effect: Deny
+            Principal: '*'
+            Action:
+              - s3:DeleteObject
+              - s3:DeleteObjectVersion
+            Resource: !Sub 'arn:${AWS::Partition}:s3:::${ProjectName}-audit-archive-${AWS::Region}-${AWS::AccountId}-${BucketSuffix}/*'
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !Sub 'arn:${AWS::Partition}:s3:::${ProjectName}-audit-archive-${AWS::Region}-${AWS::AccountId}-${BucketSuffix}'
+              - !Sub 'arn:${AWS::Partition}:s3:::${ProjectName}-audit-archive-${AWS::Region}-${AWS::AccountId}-${BucketSuffix}/*'
+            Condition:
+              Bool:
+                'aws:SecureTransport': 'false'
 
   RuntimeEnvironmentVariablesBucket:
     Type: AWS::S3::Bucket
@@ -619,6 +946,9 @@ Resources:
                 - cloudwatch.amazonaws.com
             Action: sns:Publish
             Resource: !Ref WarningSNSTopic
+            Condition:
+              StringEquals:
+                'aws:SourceAccount': !Ref AWS::AccountId
           - !If
             - HasConfidentialInfoAccountId
             - Sid: AllowPublishFromPnConfinfoAccount
@@ -630,6 +960,123 @@ Resources:
             - !Ref AWS::NoValue
       Topics:
         - !Ref WarningSNSTopic
+
+  # Long-lived KMS continuity monitor. It remains in the storage stack with the
+  # retained bucket and key, rather than disappearing with logs-export.
+  AuditArchiveKmsProtectionDeadLetterQueue:
+    Condition: MakeAuditArchiveCondition
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub '${ProjectName}-audit-archive-kms-warning-dlq'
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+
+  AuditArchiveKmsProtectionDeadLetterQueuePolicy:
+    Condition: MakeAuditArchiveCondition
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues: [!Ref AuditArchiveKmsProtectionDeadLetterQueue]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt AuditArchiveKmsProtectionDeadLetterQueue.Arn
+            Condition:
+              StringEquals:
+                'aws:SourceAccount': !Ref AWS::AccountId
+              ArnEquals:
+                'aws:SourceArn': !Sub 'arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:rule/${ProjectName}-audit-archive-kms-protection'
+
+  AuditArchiveKmsProtectionRule:
+    Condition: MakeAuditArchiveCondition
+    Type: AWS::Events::Rule
+    DependsOn: AuditArchiveKmsProtectionDeadLetterQueuePolicy
+    Properties:
+      Name: !Sub '${ProjectName}-audit-archive-kms-protection'
+      Description: Warn on DisableKey, ScheduleKeyDeletion, or PutKeyPolicy for the audit archive key
+      State: ENABLED
+      EventPattern:
+        source: [aws.kms]
+        detail-type: ['AWS API Call via CloudTrail']
+        detail:
+          eventSource: [kms.amazonaws.com]
+          eventName: [DisableKey, ScheduleKeyDeletion, PutKeyPolicy]
+          resources:
+            ARN: [!GetAtt AuditArchiveKmsKey.Arn]
+      Targets:
+        - Id: warning-topic
+          Arn: !Ref WarningSNSTopic
+          RetryPolicy:
+            MaximumRetryAttempts: 185
+            MaximumEventAgeInSeconds: 86400
+          DeadLetterConfig:
+            Arn: !GetAtt AuditArchiveKmsProtectionDeadLetterQueue.Arn
+          InputTransformer:
+            InputPathsMap:
+              action: '$.detail.eventName'
+              actor: '$.detail.userIdentity.arn'
+              key: '$.detail.requestParameters.keyId'
+            InputTemplate: '"Audit archive KMS protection event: <action> requested for <key> by <actor>. Verify key policy and availability immediately."'
+
+  AuditArchiveKmsProtectionNotificationFailedAlarm:
+    Condition: MakeAuditArchiveCondition
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-audit-archive-kms-notification-failed'
+      AlarmDescription: EventBridge failed to publish an audit archive KMS protection warning
+      Namespace: AWS/Events
+      MetricName: FailedInvocations
+      Dimensions:
+        - Name: RuleName
+          Value: !Ref AuditArchiveKmsProtectionRule
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref WarningSNSTopic]
+
+  AuditArchiveKmsProtectionDlqDeliveryFailedAlarm:
+    Condition: MakeAuditArchiveCondition
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-audit-archive-kms-dlq-delivery-failed'
+      AlarmDescription: EventBridge failed to write an audit archive KMS event to its DLQ
+      Namespace: AWS/Events
+      MetricName: InvocationsFailedToBeSentToDlq
+      Dimensions:
+        - Name: RuleName
+          Value: !Ref AuditArchiveKmsProtectionRule
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref WarningSNSTopic]
+
+  AuditArchiveKmsProtectionDeadLetterAlarm:
+    Condition: MakeAuditArchiveCondition
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-audit-archive-kms-warning-dlq'
+      AlarmDescription: An audit archive KMS protection event is waiting in the DLQ
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt AuditArchiveKmsProtectionDeadLetterQueue.QueueName
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref WarningSNSTopic]
 
   WarningDispatcherQueueStack:
     Type: AWS::CloudFormation::Stack
@@ -779,3 +1226,58 @@ Outputs:
   WarningDispatcherQueueArn:
     Value: !GetAtt WarningDispatcherQueueStack.Outputs.QueueARN
     Description: 'Warning notification dispatcher queue ARN'
+
+  # Audit log archive. Empty when the archive is disabled: pn-logs-export uses
+  # AuditArchiveBucketName to decide whether to create the delivery pipeline.
+  AuditArchiveBucketName:
+    Description: 'Audit log archive bucket name (Object Lock)'
+    Value:
+      Fn::If:
+        - MakeAuditArchiveCondition
+        - !Ref AuditArchiveBucket
+        - ''
+
+  AuditArchiveBucketArn:
+    Description: 'Audit log archive bucket ARN'
+    Value:
+      Fn::If:
+        - MakeAuditArchiveCondition
+        - !GetAtt AuditArchiveBucket.Arn
+        - ''
+
+  AuditArchiveKmsKeyArn:
+    Description: 'Audit log archive KMS key ARN'
+    Value:
+      Fn::If:
+        - MakeAuditArchiveCondition
+        - !GetAtt AuditArchiveKmsKey.Arn
+        - ''
+
+  # Pass through parameters, so that pn-logs-export uses the same values as the bucket.
+  # pn-cicd injects these outputs after the cfg file: the cfg cannot override them.
+  AuditArchiveObjectLockMode:
+    Value: !Ref AuditArchiveObjectLockMode
+
+  AuditArchiveRetentionCalculationMode:
+    Value: !Ref AuditArchiveRetentionCalculationMode
+
+  AuditArchiveDefaultRetentionDays:
+    Value: !Ref AuditArchiveDefaultRetentionDays
+
+  AuditArchiveRetention5YDays:
+    Value: !Ref AuditArchiveRetention5YDays
+
+  AuditArchiveRetention10YDays:
+    Value: !Ref AuditArchiveRetention10YDays
+
+  AuditArchiveExpire2YAfterDays:
+    Value: !Ref AuditArchiveExpire2YAfterDays
+
+  AuditArchiveExpire5YAfterDays:
+    Value: !Ref AuditArchiveExpire5YAfterDays
+
+  AuditArchiveExpire10YAfterDays:
+    Value: !Ref AuditArchiveExpire10YAfterDays
+
+  AuditArchiveDataPrefix:
+    Value: !Ref AuditArchiveDataPrefix

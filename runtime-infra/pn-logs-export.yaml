@@ -80,6 +80,12 @@ Parameters:
   TemplateBucketBaseUrl:
     Type: String
     Description: 'The S3 bucket from which to fetch the templates used by this stack.'
+  AuditArchiveTemplateURL:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^https://s3\.[a-z0-9-]+\.amazonaws\.com/[A-Za-z0-9._-]+/pn-infra/[0-9a-f]{7,64}/reviewed-fragments/audit-log-archive/[0-9a-f]{64}/audit-log-archive\.yaml\?versionId=[A-Za-z0-9._~%-]+$'
+    ConstraintDescription: Must be an S3 version-pinned URL under a SHA-256 content-addressed audit archive path
+    Description: Version-pinned URL of the reviewed audit-log-archive child template, supplied by pn-cicd
   AlarmSNSTopicArn:
     Type: String
     Description: ARN of the SNS topic for alarms
@@ -161,9 +167,173 @@ Parameters:
     Default: ""
     Description: Version of pn-metrics used to build the Data Quality configuration Layer
 
+  ### Audit log archive (fragments/audit-log-archive.yaml). Bucket, key, mode, default
+  ### retention and prefix come from the pn-infra-storage outputs; the pipeline is created
+  ### only when the bucket exists (AuditArchiveBucketName not empty).
+  AuditArchiveBucketName:
+    Type: String
+    Default: ''
+    Description: Audit log archive bucket (output of pn-infra-storage). Empty = archive disabled.
+  AuditArchiveKmsKeyArn:
+    Type: String
+    Default: ''
+    Description: Audit log archive KMS key ARN (output of pn-infra-storage)
+  AuditArchiveObjectLockMode:
+    Type: String
+    Default: GOVERNANCE
+    AllowedValues: [GOVERNANCE]
+    Description: Object Lock mode from pn-infra-storage; this release supports GOVERNANCE only
+  AuditArchiveRetentionCalculationMode:
+    Type: String
+    Default: CALENDAR_YEARS
+    AllowedValues: [CALENDAR_YEARS, TEST_DAYS]
+    Description: Calendar-anniversary mode for real environments; short day arithmetic only in sandbox
+  AuditArchiveDefaultRetentionDays:
+    Type: Number
+    Default: 731
+    AllowedValues: [1, 731]
+    Description: Default retention of the archive bucket (output of pn-infra-storage)
+  AuditArchiveDataPrefix:
+    Type: String
+    Default: audit
+    Description: Prefix of the Parquet files in the archive bucket (output of pn-infra-storage)
+  AuditArchiveRetention5YDays:
+    Type: Number
+    Default: 1827
+    AllowedValues: [2, 1827]
+    Description: Conservative day bound for AUDIT5Y; TEST_DAYS uses two days
+  AuditArchiveRetention10YDays:
+    Type: Number
+    Default: 3653
+    AllowedValues: [3, 3653]
+    Description: Conservative day bound for AUDIT10Y and errors/; TEST_DAYS uses three days
+  AuditArchiveExpire2YAfterDays:
+    Type: Number
+    Default: 737
+    AllowedValues: [2, 737]
+    Description: Lifecycle expiry of AUDIT2Y (output of pn-infra-storage)
+  AuditArchiveExpire5YAfterDays:
+    Type: Number
+    Default: 1833
+    AllowedValues: [3, 1833]
+    Description: Lifecycle expiry of AUDIT5Y (output of pn-infra-storage)
+  AuditArchiveExpire10YAfterDays:
+    Type: Number
+    Default: 3660
+    AllowedValues: [4, 3660]
+    Description: Lifecycle expiry of AUDIT10Y and errors/ (output of pn-infra-storage)
+  AuditArchiveBufferIntervalSeconds:
+    Type: Number
+    Default: 900
+    MinValue: 60
+    MaxValue: 900
+    Description: Firehose buffer interval of the audit archive (maximum file frequency per partition)
+  AuditArchiveBufferSizeMiB:
+    Type: Number
+    Default: 128
+    MinValue: 64
+    MaxValue: 128
+    Description: Firehose buffer size of the audit archive
+  AuditArchiveDataFreshnessThresholdSeconds:
+    Type: Number
+    Default: 1800
+    MinValue: 120
+    MaxValue: 3600
+    Description: Alarm threshold for the oldest record buffered by Firehose
+  AuditArchiveMaximumFutureSkewSeconds:
+    Type: Number
+    Default: 300
+    MinValue: 0
+    MaxValue: 900
+    Description: Maximum producer clock skew accepted by the audit timestamp guard
+  AuditArchiveCanaryScheduleExpression:
+    Type: String
+    Default: rate(5 minutes)
+    AllowedPattern: '^rate\([1-9][0-9]* minutes\)$'
+    Description: Schedule of the known audit canary
+  AuditArchiveCreateSyntheticTestLogGroup:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Create the Hotfix synthetic-test log group only for the authorized test
+  AuditArchiveAccountPolicyEnabled:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: >
+      Reversible ingestion switch. Explicit approved true is required after preflight;
+      omission leaves the account-wide subscription policy disabled.
+  AuditArchiveAccountPolicySelectionCriteria:
+    Type: String
+    Default: 'LogGroupName NOT IN ["/aws/kinesisfirehose/pn-audit-archive", "/aws/vendedlogs/states/pn-audit-archive-retention"]'
+    MinLength: 1
+    Description: >
+      Excludes the archive Firehose and retention service log groups. The replay log
+      group /aws/audit-archive/pn-audit-archive-reprocess remains intentionally included.
+  AuditArchiveGlueDatabaseName:
+    Type: String
+    Default: audit_archive
+    Description: Glue database of the audit archive table
+  AuditArchiveProjectionStartDate:
+    Type: String
+    Default: '2026-01-01'
+    AllowedPattern: '^(?:(?:[0-9]{4}-(?:01|03|05|07|08|10|12)-(?:0[1-9]|[12][0-9]|3[01]))|(?:[0-9]{4}-(?:04|06|09|11)-(?:0[1-9]|[12][0-9]|30))|(?:[0-9]{4}-02-(?:0[1-9]|1[0-9]|2[0-8]))|(?:(?:(?:[0-9]{2}(?:0[48]|[2468][048]|[13579][26]))|(?:(?:[13579][26]|[2468][048])00))-02-29))$'
+    ConstraintDescription: Must be a valid Gregorian date in yyyy-MM-dd format
+    Description: First accepted event date and first dt partition projected by the audit archive table
+  WarningSNSTopicArn:
+    Type: String
+    AllowedPattern: '^arn:[^:]+:sns:[^:]+:[0-9]{12}:.+$'
+    ConstraintDescription: Must be a non-empty SNS topic ARN
+    Description: ARN of the SNS topic for warnings (output of pn-infra-storage)
+
+
+Rules:
+  AuditArchiveProjectNameGuard:
+    RuleCondition: !Not [!Equals [!Ref AuditArchiveBucketName, '']]
+    Assertions:
+      - Assert: !Equals [!Ref ProjectName, pn]
+        AssertDescription: This release supports the audit archive only for ProjectName=pn
+  AuditArchiveTemplateUrlGuard:
+    RuleCondition: !Not [!Equals [!Ref AuditArchiveBucketName, '']]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref AuditArchiveTemplateURL, '']]
+        AssertDescription: An enabled archive requires the version-pinned content-addressed child template URL from pn-cicd
+  AuditArchiveProductionGuard:
+    RuleCondition: !And
+      - !Not [!Equals [!Ref AuditArchiveBucketName, '']]
+      - !Equals [!Ref EnvironmentType, prod]
+    Assertions:
+      - Assert: !Equals [!Ref AuditArchiveRetentionCalculationMode, CALENDAR_YEARS]
+        AssertDescription: Production requires CALENDAR_YEARS retention
+      - Assert: !Equals [!Ref AuditArchiveObjectLockMode, GOVERNANCE]
+        AssertDescription: This release supports GOVERNANCE mode only
+  AuditArchiveRetentionInvariants:
+    Assertions:
+      - Assert: !Or
+          - !And
+            - !Equals [!Ref AuditArchiveRetentionCalculationMode, TEST_DAYS]
+            - !Equals [!Ref AuditArchiveDefaultRetentionDays, '1']
+            - !Equals [!Ref AuditArchiveRetention5YDays, '2']
+            - !Equals [!Ref AuditArchiveRetention10YDays, '3']
+            - !Equals [!Ref AuditArchiveExpire2YAfterDays, '2']
+            - !Equals [!Ref AuditArchiveExpire5YAfterDays, '3']
+            - !Equals [!Ref AuditArchiveExpire10YAfterDays, '4']
+          - !And
+            - !Equals [!Ref AuditArchiveRetentionCalculationMode, CALENDAR_YEARS]
+            - !Equals [!Ref AuditArchiveDefaultRetentionDays, '731']
+            - !Equals [!Ref AuditArchiveRetention5YDays, '1827']
+            - !Equals [!Ref AuditArchiveRetention10YDays, '3653']
+            - !Equals [!Ref AuditArchiveExpire2YAfterDays, '737']
+            - !Equals [!Ref AuditArchiveExpire5YAfterDays, '1833']
+            - !Equals [!Ref AuditArchiveExpire10YAfterDays, '3660']
+        AssertDescription: >
+          Use a complete TEST_DAYS or CALENDAR_YEARS profile; both enforce
+          default < 5Y < 10Y and lifecycle expiry after retention.
+
 
 Conditions:
   HasOpenSearchExport: !Not [ !Equals [ !Ref OpenSearchClusterEndpoint, "" ] ]
+  HasAuditArchive: !Not [ !Equals [ !Ref AuditArchiveBucketName, "" ] ]
   HasConfidentialInfoAccountId: !Not [ !Equals [ !Ref ConfidentialInfoAccountId, "-" ] ]
   IsUatEnvironment: !Equals [ !Ref EnvironmentType, "uat" ]
   IsProdEnvironment: !Equals [ !Ref EnvironmentType, "prod" ]
@@ -216,6 +386,47 @@ Resources:
         StreamNamePrefix: 'logsTos3'
         AlarmSNSTopicArn: !Ref AlarmSNSTopicArn
         StreamContent: CLOUDWATCH_LOGS
+
+  ###   Immutable audit log archive: AUDIT2Y/5Y/10Y events only, Parquet, Object Lock  ###
+  ###########################################################################
+  AuditLogArchive:
+    Condition: HasAuditArchive
+    Type: AWS::CloudFormation::Stack
+    Metadata:
+      cfn-lint:
+        config:
+          # W1030: the empty default of AuditArchiveTemplateURL is only legal when the
+          # archive is disabled; the AuditArchiveTemplateUrlGuard rule rejects it whenever
+          # HasAuditArchive is true, so the Ref can never resolve to '' for this resource.
+          ignore_checks: [W1030]
+    Properties:
+      TemplateURL: !Ref AuditArchiveTemplateURL
+      Parameters:
+        ProjectName: !Ref ProjectName
+        EnvironmentType: !Ref EnvironmentType
+        AuditArchiveBucketName: !Ref AuditArchiveBucketName
+        AuditArchiveKmsKeyArn: !Ref AuditArchiveKmsKeyArn
+        AlarmSNSTopicArn: !Ref AlarmSNSTopicArn
+        WarningSNSTopicArn: !Ref WarningSNSTopicArn
+        ObjectLockMode: !Ref AuditArchiveObjectLockMode
+        RetentionCalculationMode: !Ref AuditArchiveRetentionCalculationMode
+        DefaultRetentionDays: !Ref AuditArchiveDefaultRetentionDays
+        Retention5YDays: !Ref AuditArchiveRetention5YDays
+        Retention10YDays: !Ref AuditArchiveRetention10YDays
+        Expire2YAfterDays: !Ref AuditArchiveExpire2YAfterDays
+        Expire5YAfterDays: !Ref AuditArchiveExpire5YAfterDays
+        Expire10YAfterDays: !Ref AuditArchiveExpire10YAfterDays
+        MaximumFutureSkewSeconds: !Ref AuditArchiveMaximumFutureSkewSeconds
+        DataPrefix: !Ref AuditArchiveDataPrefix
+        GlueDatabaseName: !Ref AuditArchiveGlueDatabaseName
+        ProjectionStartDate: !Ref AuditArchiveProjectionStartDate
+        BufferSizeMiB: !Ref AuditArchiveBufferSizeMiB
+        BufferIntervalSeconds: !Ref AuditArchiveBufferIntervalSeconds
+        DataFreshnessThresholdSeconds: !Ref AuditArchiveDataFreshnessThresholdSeconds
+        CanaryScheduleExpression: !Ref AuditArchiveCanaryScheduleExpression
+        CreateSyntheticTestLogGroup: !Ref AuditArchiveCreateSyntheticTestLogGroup
+        AccountPolicyEnabled: !Ref AuditArchiveAccountPolicyEnabled
+        AccountPolicySelectionCriteria: !Ref AuditArchiveAccountPolicySelectionCriteria
 
   ###    Export CloudWatch Logs to Log saving Bucket in Parquet format    ###
   ###########################################################################
@@ -355,4 +566,20 @@ Outputs:
       !If
       - HasOpenSearchExport
       - !GetAtt LogsToOpenSearch.Outputs.DeliveryLambdaArn
+      - ''
+
+  AuditArchiveDeliveryStreamArn:
+    Description: 'Audit log archive delivery stream ARN'
+    Value:
+      !If
+      - HasAuditArchive
+      - !GetAtt AuditLogArchive.Outputs.DeliveryStreamArn
+      - ''
+
+  AuditArchiveRetentionStateMachineArn:
+    Description: 'Audit log archive retention state machine ARN'
+    Value:
+      !If
+      - HasAuditArchive
+      - !GetAtt AuditLogArchive.Outputs.RetentionStateMachineArn
       - ''
