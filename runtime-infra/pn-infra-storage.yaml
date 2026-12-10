@@ -2,6 +2,30 @@ AWSTemplateFormatVersion: "2010-09-09"
 Description: "Infra storage resources"
 
 Parameters:
+  AuditArchiveEnabled:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Provision the audit archive. Never disable a provisioned archive to pause ingestion.
+  AuditArchiveAccountPolicyEnabled:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Start or pause new deliveries through the CloudWatch account subscription.
+  AuditArchiveRetentionProfile:
+    Type: String
+    Default: ''
+    AllowedValues: ['', SHORT_TERM, STANDARD]
+    Description: Required on provisioning. Choose the retention profile explicitly.
+  AuditArchiveObjectLockMode:
+    Type: String
+    Default: GOVERNANCE
+    AllowedValues: [GOVERNANCE, COMPLIANCE]
+  EnvironmentType:
+    Type: String
+    Default: ''
+    Description: Execution environment supplied by the CORE Terraform outputs. Required for the audit archive.
+
   
   ProjectName:
     Type: String
@@ -150,7 +174,25 @@ Parameters:
     Default: '-'
     Description: AWS AccountId of the confidential info account in same environment
 
+Rules:
+  IngestionRequiresAuditArchive:
+    RuleCondition: !Equals [!Ref AuditArchiveAccountPolicyEnabled, 'true']
+    Assertions:
+      - Assert: !Equals [!Ref AuditArchiveEnabled, 'true']
+        AssertDescription: Ingestion requires a provisioned archive.
+  AuditArchiveProvisioningInputs:
+    RuleCondition: !Equals [!Ref AuditArchiveEnabled, 'true']
+    Assertions:
+      - Assert: !Not [!Equals [!Ref BucketSuffix, '']]
+        AssertDescription: The archive requires a storage bucket suffix.
+      - Assert:
+          Fn::Contains: [[dev, test, uat, hotfix, prod], !Ref EnvironmentType]
+        AssertDescription: The archive requires a supported CORE execution environment.
+      - Assert: !Not [!Equals [!Ref AuditArchiveRetentionProfile, '']]
+        AssertDescription: Choose SHORT_TERM or STANDARD when provisioning.
+
 Conditions:
+  CreateAuditLogArchive: !Equals [!Ref AuditArchiveEnabled, 'true']
   MakeBucketCondition: !Not [ !Equals [ !Ref BucketSuffix, '' ]]
 
   ActivateSafeStorageCondition: !And [ !Condition MakeBucketCondition, !Condition HasConfidentialInfoAccountId]
@@ -164,6 +206,24 @@ Conditions:
   HasDataLakeAccountId2: !And [ !Not [ !Equals [ !Ref DataLakeAccountId2, '-' ] ], !Not [ !Equals [ !Ref DataLakeAccountId2, '' ] ] ]
 
 Resources:
+  AuditLogArchive:
+    Type: AWS::CloudFormation::Stack
+    Condition: CreateAuditLogArchive
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    DependsOn: CanPublishWarningSNSTopicPolicy
+    Properties:
+      TemplateURL: !Sub '${TemplateBucketBaseUrl}/fragments/audit-log-archive.yaml'
+      Parameters:
+        ProjectName: !Ref ProjectName
+        EnvironmentType: !Ref EnvironmentType
+        BucketSuffix: !Ref BucketSuffix
+        AuditArchiveObjectLockMode: !Ref AuditArchiveObjectLockMode
+        AuditArchiveRetentionProfile: !Ref AuditArchiveRetentionProfile
+        AccountPolicyEnabled: !Ref AuditArchiveAccountPolicyEnabled
+        AlarmSNSTopicArn: !Ref AlarmSNSTopicArn
+        WarningSNSTopicArn: !Ref WarningSNSTopic
+
   
   ### - S3 Bucket for logs storages
   ###########################################

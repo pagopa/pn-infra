@@ -1,0 +1,1636 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Immutable audit log archive: CloudWatch Logs account-level subscription filter policy
+  (AUDIT2Y/5Y/10Y events only) -> Firehose (decompression, message extraction,
+  record de-aggregation, dynamic partitioning by retention tier and event date, native
+  Parquet conversion) -> S3 bucket with Object Lock.
+  Includes the Glue catalog used by Firehose and Athena, the Step Functions state machine
+  that extends Object Lock retention per tier, and the alarms.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Description: Project name identifier
+  EnvironmentType:
+    Type: String
+    AllowedValues: [dev, test, uat, hotfix, prod]
+  BucketSuffix:
+    Type: String
+    MinLength: 1
+  AlarmSNSTopicArn:
+    Type: String
+    AllowedPattern: '^arn:[^:]+:sns:[^:]+:[0-9]{12}:.+$'
+    ConstraintDescription: Must be a non-empty SNS topic ARN
+    Description: SNS topic for alarms (delivery, retention)
+  WarningSNSTopicArn:
+    Type: String
+    AllowedPattern: '^arn:[^:]+:sns:[^:]+:[0-9]{12}:.+$'
+    ConstraintDescription: Must be a non-empty SNS topic ARN
+    Description: SNS topic for warnings (failed conversions, throttling, records written to the error prefix)
+  AuditArchiveObjectLockMode:
+    Type: String
+    AllowedValues: [GOVERNANCE, COMPLIANCE]
+  AuditArchiveRetentionProfile:
+    Type: String
+    AllowedValues: [SHORT_TERM, STANDARD]
+  MaximumFutureSkewSeconds:
+    Type: Number
+    Default: 300
+    MinValue: 0
+    MaxValue: 900
+    Description: Maximum producer clock skew accepted by the JQ UTC timestamp guard
+  DataPrefix:
+    Type: String
+    Default: audit
+    Description: Prefix of the Parquet files, shared by delivery, catalog and lifecycle.
+  GlueDatabaseName:
+    Type: String
+    Default: audit_archive
+  GlueTableName:
+    Type: String
+    Default: audit_parquet
+  ProjectionStartDate:
+    Type: String
+    Default: '2026-01-01'
+    AllowedPattern: '^(?:(?:[0-9]{4}-(?:01|03|05|07|08|10|12)-(?:0[1-9]|[12][0-9]|3[01]))|(?:[0-9]{4}-(?:04|06|09|11)-(?:0[1-9]|[12][0-9]|30))|(?:[0-9]{4}-02-(?:0[1-9]|1[0-9]|2[0-8]))|(?:(?:(?:[0-9]{2}(?:0[48]|[2468][048]|[13579][26]))|(?:(?:[13579][26]|[2468][048])00))-02-29))$'
+    ConstraintDescription: Must be a valid Gregorian date in yyyy-MM-dd format
+    Description: First accepted event date and first date of the dt partition projection
+  BufferSizeMiB:
+    Type: Number
+    Default: 128
+    MinValue: 64
+    MaxValue: 128
+    Description: Firehose buffer size. Minimum 64 MiB with data format conversion.
+  BufferIntervalSeconds:
+    Type: Number
+    Default: 900
+    MinValue: 60
+    MaxValue: 900
+    Description: Firehose buffer interval, i.e. the maximum file frequency per partition
+  DataFreshnessThresholdSeconds:
+    Type: Number
+    Default: 1800
+    MinValue: 120
+    MaxValue: 3600
+    Description: Alarm threshold for the oldest record buffered by Firehose
+  CanaryScheduleExpression:
+    Type: String
+    Default: rate(5 minutes)
+    AllowedPattern: '^rate\([1-9][0-9]* minutes\)$'
+    ConstraintDescription: Must be an EventBridge rate expression in whole minutes
+    Description: Schedule of the known audit canary used by zero-ingress and end-to-end heartbeat alarms
+  AccountPolicyEnabled:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Create the CloudWatch Logs account-level subscription filter policy only after an explicit approved enablement
+  CreateSyntheticTestLogGroup:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Create the Hotfix synthetic-test log group only when the test has been authorized
+  AccountPolicySelectionCriteria:
+    Type: String
+    Default: 'LogGroupName NOT IN ["/aws/kinesisfirehose/pn-audit-archive", "/aws/vendedlogs/states/pn-audit-archive-retention"]'
+    MinLength: 1
+    Description: >
+      Log groups excluded from the account policy. The safe default prevents recursive
+      ingestion of Firehose and Step Functions service logs. The replay log group
+      /aws/audit-archive/pn-audit-archive-reprocess is intentionally not excluded.
+
+Rules:
+  AuditArchiveProjectNameGuard:
+    Assertions:
+      - Assert: !Equals [!Ref ProjectName, pn]
+        AssertDescription: This release supports the audit archive only for ProjectName=pn
+  StandardOnlyInProduction:
+    RuleCondition: !Equals [!Ref AuditArchiveRetentionProfile, STANDARD]
+    Assertions:
+      - Assert: !Equals [!Ref EnvironmentType, prod]
+        AssertDescription: STANDARD retention is only available in production.
+  SyntheticTestLogGroupEnvironmentGuard:
+    Assertions:
+      - Assert: !Not
+          - !And
+            - !Equals [!Ref CreateSyntheticTestLogGroup, 'true']
+            - !Equals [!Ref EnvironmentType, prod]
+        AssertDescription: La creazione del log group sintetico in produzione e' vietata; ogni eccezione richiede una decisione esplicita. [TBD - requires stakeholder input]
+
+Mappings:
+  RetentionProfiles:
+    ShortTerm: {BaseDays: '1', FiveDays: '2', TenDays: '3', Expire2Days: '2', Expire5Days: '3', Expire10Days: '4'}
+    Standard: {BaseDays: '731', FiveDays: '1827', TenDays: '3653', Expire2Days: '737', Expire5Days: '1833', Expire10Days: '3660'}
+
+Conditions:
+  StandardRetention: !Equals [!Ref AuditArchiveRetentionProfile, STANDARD]
+  CreateAccountPolicy: !Equals [!Ref AccountPolicyEnabled, 'true']
+  HasSelectionCriteria: !Not [!Equals [!Ref AccountPolicySelectionCriteria, '']]
+  CreateSyntheticTestLogGroupCondition: !Equals [!Ref CreateSyntheticTestLogGroup, 'true']
+
+Resources:
+  AuditArchiveKmsKey:
+    Type: AWS::KMS::Key
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: Audit log archive encryption key (bucket, Firehose stream, archive log groups)
+      EnableKeyRotation: true
+      KeyPolicy:
+        Version: "2012-10-17"
+        Id: !Sub '${AWS::StackName}-audit-archive'
+        Statement:
+          - Sid: Allow data account to do everything
+            Effect: Allow
+            Principal:
+              AWS: !Sub arn:aws:iam::${AWS::AccountId}:root
+            Action:
+              - "kms:Create*"
+              - "kms:Describe*"
+              - "kms:Enable*"
+              - "kms:List*"
+              - "kms:Put*"
+              - "kms:Update*"
+              - "kms:Revoke*"
+              - "kms:Disable*"
+              - "kms:Get*"
+              - "kms:Delete*"
+              - "kms:ScheduleKeyDeletion"
+              - "kms:CancelKeyDeletion"
+              - kms:*Tag*
+              - kms:*tag*
+            Resource: "*"
+          - Sid: Allow account principals to use key for encrypt/decrypt
+            Effect: Allow
+            Principal:
+              AWS:
+                - !Sub arn:aws:iam::${AWS::AccountId}:root
+            Action:
+              - kms:Encrypt
+              - kms:Decrypt
+              - kms:ReEncrypt*
+              - kms:GenerateDataKey*
+              - kms:DescribeKey
+            Resource: "*"
+          # The Firehose error log group and the retention state machine log group are
+          # encrypted with this key (fragments/audit-log-archive.yaml).
+          - Sid: Allow CloudWatch Logs to use the key for the archive log groups
+            Effect: Allow
+            Principal:
+              Service: !Sub 'logs.${AWS::Region}.amazonaws.com'
+            Action:
+              - kms:Encrypt
+              - kms:Decrypt
+              - kms:ReEncrypt*
+              - kms:GenerateDataKey*
+              - kms:DescribeKey
+            Resource: "*"
+            Condition:
+              ArnLike:
+                'kms:EncryptionContext:aws:logs:arn': !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:*${ProjectName}-audit-archive*'
+
+  AuditArchiveKmsKeyAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: !Sub 'alias/${ProjectName}-audit-archive-${BucketSuffix}'
+      TargetKeyId: !Ref AuditArchiveKmsKey
+
+  AuditArchiveBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub '${ProjectName}-audit-archive-${AWS::Region}-${AWS::AccountId}-${BucketSuffix}'
+      VersioningConfiguration:
+        Status: Enabled
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              KMSMasterKeyID: !Ref AuditArchiveKmsKey
+              SSEAlgorithm: 'aws:kms'
+            BucketKeyEnabled: true
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      ObjectLockEnabled: true
+      ObjectLockConfiguration:
+        ObjectLockEnabled: Enabled
+        Rule:
+          DefaultRetention:
+            Mode: !Ref AuditArchiveObjectLockMode
+            Days: !If [StandardRetention, !Ref AWS::NoValue, !FindInMap [RetentionProfiles, ShortTerm, BaseDays]]
+            Years: !If [StandardRetention, 2, !Ref AWS::NoValue]
+      # "Object Created" events to EventBridge: trigger of the retention state machine
+      # and of the error-prefix notification in this fragment.
+      NotificationConfiguration:
+        EventBridgeConfiguration:
+          EventBridgeEnabled: true
+      # Deletion per retention tier. In a versioned bucket the expiration adds a delete
+      # marker; the locked version is removed by NoncurrentVersionExpiration, which S3
+      # applies only once the Object Lock retention has passed.
+      LifecycleConfiguration:
+        Rules:
+          - Id: AuditTransitionToGlacierIr
+            Status: !If [StandardRetention, Enabled, Disabled]
+            Transitions:
+              - StorageClass: GLACIER_IR
+                TransitionInDays: 0
+          - Id: DeleteAudit2Y
+            Status: Enabled
+            Prefix: !Sub '${DataPrefix}/tier=AUDIT2Y/'
+            ExpirationInDays: !If [StandardRetention, !FindInMap [RetentionProfiles, Standard, Expire2Days], !FindInMap [RetentionProfiles, ShortTerm, Expire2Days]]
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 1
+          - Id: DeleteAudit5Y
+            Status: Enabled
+            Prefix: !Sub '${DataPrefix}/tier=AUDIT5Y/'
+            ExpirationInDays: !If [StandardRetention, !FindInMap [RetentionProfiles, Standard, Expire5Days], !FindInMap [RetentionProfiles, ShortTerm, Expire5Days]]
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 1
+          - Id: DeleteAudit10Y
+            Status: Enabled
+            Prefix: !Sub '${DataPrefix}/tier=AUDIT10Y/'
+            ExpirationInDays: !If [StandardRetention, !FindInMap [RetentionProfiles, Standard, Expire10Days], !FindInMap [RetentionProfiles, ShortTerm, Expire10Days]]
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 1
+          - Id: DeleteAuditErrorsAs10Y
+            Status: Enabled
+            Prefix: 'errors/'
+            ExpirationInDays: !If [StandardRetention, !FindInMap [RetentionProfiles, Standard, Expire10Days], !FindInMap [RetentionProfiles, ShortTerm, Expire10Days]]
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 1
+          - Id: AuditHousekeeping
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+            ExpiredObjectDeleteMarker: true
+
+  # Bucket and protective policy must survive removal or replacement.
+  AuditArchiveBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Bucket: !Ref AuditArchiveBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyBypassGovernanceRetention
+            Effect: Deny
+            Principal: '*'
+            Action: s3:BypassGovernanceRetention
+            Resource: !Sub 'arn:${AWS::Partition}:s3:::${ProjectName}-audit-archive-${AWS::Region}-${AWS::AccountId}-${BucketSuffix}/*'
+          - Sid: DenyWritesExceptFirehose
+            Effect: Deny
+            Principal: '*'
+            Action: s3:PutObject
+            Resource: !Sub 'arn:${AWS::Partition}:s3:::${ProjectName}-audit-archive-${AWS::Region}-${AWS::AccountId}-${BucketSuffix}/*'
+            Condition:
+              ArnNotLike:
+                'aws:PrincipalArn': !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ProjectName}-audit-archive-firehose-role'
+          - Sid: DenyDeletes
+            Effect: Deny
+            Principal: '*'
+            Action:
+              - s3:DeleteObject
+              - s3:DeleteObjectVersion
+            Resource: !Sub 'arn:${AWS::Partition}:s3:::${ProjectName}-audit-archive-${AWS::Region}-${AWS::AccountId}-${BucketSuffix}/*'
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !Sub 'arn:${AWS::Partition}:s3:::${ProjectName}-audit-archive-${AWS::Region}-${AWS::AccountId}-${BucketSuffix}'
+              - !Sub 'arn:${AWS::Partition}:s3:::${ProjectName}-audit-archive-${AWS::Region}-${AWS::AccountId}-${BucketSuffix}/*'
+            Condition:
+              Bool:
+                'aws:SecureTransport': 'false'
+
+  AuditArchiveKmsProtectionDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub '${ProjectName}-audit-archive-kms-warning-dlq'
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+
+  AuditArchiveKmsProtectionDeadLetterQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues: [!Ref AuditArchiveKmsProtectionDeadLetterQueue]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt AuditArchiveKmsProtectionDeadLetterQueue.Arn
+            Condition:
+              StringEquals:
+                'aws:SourceAccount': !Ref AWS::AccountId
+              ArnEquals:
+                'aws:SourceArn': !Sub 'arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:rule/${ProjectName}-audit-archive-kms-protection'
+
+  AuditArchiveKmsProtectionRule:
+    Type: AWS::Events::Rule
+    DependsOn: AuditArchiveKmsProtectionDeadLetterQueuePolicy
+    Properties:
+      Name: !Sub '${ProjectName}-audit-archive-kms-protection'
+      Description: Warn on DisableKey, ScheduleKeyDeletion, or PutKeyPolicy for the audit archive key
+      State: ENABLED
+      EventPattern:
+        source: [aws.kms]
+        detail-type: ['AWS API Call via CloudTrail']
+        detail:
+          eventSource: [kms.amazonaws.com]
+          eventName: [DisableKey, ScheduleKeyDeletion, PutKeyPolicy]
+          resources:
+            ARN: [!GetAtt AuditArchiveKmsKey.Arn]
+      Targets:
+        - Id: warning-topic
+          Arn: !Ref WarningSNSTopicArn
+          RetryPolicy:
+            MaximumRetryAttempts: 185
+            MaximumEventAgeInSeconds: 86400
+          DeadLetterConfig:
+            Arn: !GetAtt AuditArchiveKmsProtectionDeadLetterQueue.Arn
+          InputTransformer:
+            InputPathsMap:
+              action: '$.detail.eventName'
+            InputTemplate: '{"eventType":"report","producer":"pn-audit-archive","title":"Audit archive KMS protection event","data":{"metrics":{"operation":<action>}}}'
+
+  AuditArchiveKmsProtectionNotificationFailedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-audit-archive-kms-notification-failed'
+      AlarmDescription: EventBridge failed to publish an audit archive KMS protection warning
+      Namespace: AWS/Events
+      MetricName: FailedInvocations
+      Dimensions:
+        - Name: RuleName
+          Value: !Ref AuditArchiveKmsProtectionRule
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref WarningSNSTopicArn]
+
+  AuditArchiveKmsProtectionDlqDeliveryFailedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-audit-archive-kms-dlq-delivery-failed'
+      AlarmDescription: EventBridge failed to write an audit archive KMS event to its DLQ
+      Namespace: AWS/Events
+      MetricName: InvocationsFailedToBeSentToDlq
+      Dimensions:
+        - Name: RuleName
+          Value: !Ref AuditArchiveKmsProtectionRule
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref WarningSNSTopicArn]
+
+  AuditArchiveKmsProtectionDeadLetterAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-audit-archive-kms-warning-dlq'
+      AlarmDescription: An audit archive KMS protection event is waiting in the DLQ
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt AuditArchiveKmsProtectionDeadLetterQueue.QueueName
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref WarningSNSTopicArn]
+
+
+  ReplayLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/audit-archive/pn-audit-archive-reprocess
+      KmsKeyId: !GetAtt AuditArchiveKmsKey.Arn
+      RetentionInDays: 30
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref EnvironmentType
+
+  SyntheticTestLogGroup:
+    Type: AWS::Logs::LogGroup
+    Condition: CreateSyntheticTestLogGroupCondition
+    Properties:
+      LogGroupName: /aws/audit-archive/pn-audit-archive-test-sintetico
+      KmsKeyId: !GetAtt AuditArchiveKmsKey.Arn
+      RetentionInDays: 7
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref EnvironmentType
+
+  ###  1. Glue catalog: database and table with partition projection.           ###
+  ###     Read by Firehose for the Parquet conversion and by Athena for search.  ###
+  ###     Rule: a JSON field not listed here is not archived.                    ###
+  ###########################################################################
+  AuditDatabase:
+    Type: AWS::Glue::Database
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseInput:
+        Name: !Ref GlueDatabaseName
+        Description: Immutable archive of the SEND audit logs (Parquet, Object Lock)
+
+  AuditTable:
+    Type: AWS::Glue::Table
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseName: !Ref AuditDatabase
+      TableInput:
+        Name: !Ref GlueTableName
+        Description: >
+          Audit events (AUDIT2Y, AUDIT5Y, AUDIT10Y) converted to Parquet by Firehose.
+          Union of the fields of the Java microservices (Logstash encoder) and of the
+          Lambda functions (pino). A field not listed here is not archived.
+        TableType: EXTERNAL_TABLE
+        Parameters:
+          classification: parquet
+          parquet.compression: SNAPPY
+          EXTERNAL: 'true'
+          projection.enabled: 'true'
+          projection.tier.type: enum
+          projection.tier.values: AUDIT2Y,AUDIT5Y,AUDIT10Y
+          projection.dt.type: date
+          projection.dt.format: yyyy-MM-dd
+          projection.dt.range: !Sub '${ProjectionStartDate},NOW'
+          projection.dt.interval: '1'
+          projection.dt.interval.unit: DAYS
+          storage.location.template: !Sub 's3://${AuditArchiveBucket}/${DataPrefix}/tier=${!tier}/dt=${!dt}/'
+        PartitionKeys:
+          - Name: tier
+            Type: string
+            Comment: Retention tier, from the AUDITnY tag of the event
+          - Name: dt
+            Type: string
+            Comment: Event date UTC (yyyy-MM-dd), from @timestamp or time
+        StorageDescriptor:
+          Location: !Sub 's3://${AuditArchiveBucket}/${DataPrefix}/'
+          InputFormat: org.apache.hadoop.hive.ql.io.parquet.MapredParquetInputFormat
+          OutputFormat: org.apache.hadoop.hive.ql.io.parquet.MapredParquetOutputFormat
+          Compressed: true
+          StoredAsSubDirectories: false
+          SerdeInfo:
+            SerializationLibrary: org.apache.hadoop.hive.ql.io.parquet.serde.ParquetHiveSerDe
+            Parameters:
+              serialization.format: '1'
+          # 69 columns (schema v2, 2026-11-10: field census of production 2026-11-04 plus the
+          # reference JSON). Type string wherever the JSON is not certainly numeric ("level" is
+          # "INFO" in the microservices and 30 in the Lambdas). Glue lowercases column names:
+          # JSON keys with uppercase letters or special characters are mapped column -> key in the
+          # OpenX deserializer of the delivery stream (ColumnToJsonKeyMappings).
+          Columns:
+            - {Name: event_ts, Type: string, Comment: 'From @timestamp (Java microservices). ISO 8601 UTC.'}
+            - {Name: time, Type: string, Comment: 'Event time of the Lambda functions (pino). ISO 8601 UTC.'}
+            - {Name: eventtime, Type: string, Comment: 'From eventTime (pn-safestorage-logger).'}
+            - {Name: version, Type: string, Comment: 'From @version (Logstash).'}
+            - {Name: message, Type: string, Comment: 'Audit text. [AUD_TYPE] BEFORE|SUCCESS|FAILURE - ...'}
+            - {Name: msg, Type: string, Comment: 'Lambda only (pino).'}
+            - {Name: name, Type: string, Comment: 'Lambda only, always AUDIT_LOG.'}
+            - {Name: logger_name, Type: string}
+            - {Name: thread_name, Type: string}
+            - {Name: level, Type: string, Comment: 'Mixed type in JSON (INFO in microservices, 30 in Lambdas).'}
+            - {Name: level_value, Type: int}
+            - {Name: aud_type, Type: string, Comment: 'Audit type (AUD_NT_*, AUD_ACC_*, AUD_CA_*, AUD_DOWNLOAD, ...).'}
+            - {Name: aud_orig, Type: string}
+            - {Name: uid, Type: string, Comment: 'Pseudonymised user id. Search key.'}
+            - {Name: cx_type, Type: string}
+            - {Name: cx_id, Type: string}
+            - {Name: iun, Type: string, Comment: 'Notification id, contains year and month. Search key.'}
+            - {Name: recipient_id, Type: string}
+            - {Name: mandateid, Type: string, Comment: 'May contain the string "null".'}
+            - {Name: source_channel, Type: string}
+            - {Name: source_channel_details, Type: string}
+            - {Name: trace_id, Type: string}
+            - {Name: aws_xray_trace_id, Type: string, Comment: 'From AWS-XRAY-TRACE-ID (Java microservices).'}
+            - {Name: tags, Type: 'array<string>', Comment: 'Retention tag and, in some services, the alarm marker.'}
+            - {Name: hostname, Type: string}
+            - {Name: pid, Type: int}
+            - {Name: v, Type: int}
+            - {Name: jti, Type: string}
+            - {Name: request_id, Type: string, Comment: 'API Gateway request id (pn-tokenExchangeLambda).'}
+            - {Name: eventid, Type: string, Comment: 'From eventID.'}
+            - {Name: eventname, Type: string, Comment: 'From eventName.'}
+            - {Name: requestid, Type: string, Comment: 'From requestID (S3 request id, differs from request_id).'}
+            - {Name: bucketfilekey, Type: string, Comment: 'From bucketFileKey.'}
+            - {Name: requestsignedheaders, Type: string, Comment: 'From requestSignedHeaders.'}
+            - {Name: requestsigningalgorithm, Type: string, Comment: 'From requestSigningAlgorithm.'}
+            - {Name: requestdate, Type: string, Comment: 'From requestDate.'}
+            - {Name: cx_groups, Type: string}
+            - {Name: cx_role, Type: string}
+            - {Name: ctx_topic, Type: string}
+            - {Name: ctx_request_id, Type: string}
+            - {Name: ctx_awsmessageid, Type: string, Comment: 'From ctx_awsMessageId (pn-paper-channel).'}
+            - {Name: ctx_recipient_index, Type: string, Comment: 'String in JSON ("0"), not a number.'}
+            - {Name: ctx_safestorage_filekey, Type: string}
+            - {Name: cxt_communication_type, Type: string, Comment: 'Typo cxt in the producer code, preserved.'}
+            - {Name: stack_trace, Type: string}
+            - {Name: traceid, Type: string, Comment: 'From traceId (Micrometer). Differs from trace_id.'}
+            - {Name: spanid, Type: string, Comment: 'From spanId (Micrometer). Differs from span_id.'}
+            - {Name: span_id, Type: string}
+            - {Name: trace_flags, Type: string}
+            - {Name: mandate_workflow_type, Type: string}
+            - {Name: delegator_id, Type: string}
+            - {Name: delegate_id, Type: string}
+            - {Name: nis, Type: string}
+            - {Name: error_category, Type: string}
+            - {Name: set_id, Type: string}
+            - {Name: lollipop_original_url, Type: string}
+            - {Name: lollipop_original_method, Type: string}
+            - {Name: lollipop_public_key, Type: string}
+            - {Name: lollipop_assertion_ref, Type: string}
+            - {Name: lollipop_assertion_type, Type: string}
+            - {Name: lollipop_signature_input, Type: string}
+            - {Name: lollipop_signature, Type: string}
+            - {Name: xpagopahelpduid, Type: string, Comment: 'From xPagopaHelpdUid, helpdesk operator (AUDIT2Y).'}
+            - {Name: eventsource, Type: string, Comment: 'From eventSource.'}
+            - {Name: awsregion, Type: string, Comment: 'From awsRegion.'}
+            - {Name: functionarn, Type: string, Comment: 'From functionArn.'}
+            - {Name: useridentity, Type: string, Comment: 'From userIdentity, CloudTrail object kept as JSON text.'}
+            - {Name: event, Type: string, Comment: 'Object kept as JSON text (diagnostic-compatibility-layer, decommissioned).'}
+            - {Name: result, Type: string, Comment: 'Object kept as JSON text (diagnostic-compatibility-layer, decommissioned).'}
+
+  ###  2. Firehose role. The name is fixed: the archive bucket policy          ###
+  ###     (pn-infra-storage) allows writes to this role name only.             ###
+  ###########################################################################
+  AuditView:
+    Type: AWS::Glue::Table
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseName: !Ref AuditDatabase
+      TableInput:
+        Name: v_audit
+        TableType: VIRTUAL_VIEW
+        Parameters: {presto_view: 'true'}
+        ViewExpandedText: '/* Presto View */'
+        StorageDescriptor:
+          Columns:
+            - {Name: event_ts_raw, Type: 'string'}
+            - {Name: event_time, Type: 'timestamp'}
+            - {Name: formato, Type: 'string'}
+            - {Name: tier, Type: 'string'}
+            - {Name: dt, Type: 'string'}
+            - {Name: aud_type, Type: 'string'}
+            - {Name: uid, Type: 'string'}
+            - {Name: cx_type, Type: 'string'}
+            - {Name: cx_id, Type: 'string'}
+            - {Name: iun, Type: 'string'}
+            - {Name: recipient_id, Type: 'string'}
+            - {Name: delegator_id, Type: 'string'}
+            - {Name: delegate_id, Type: 'string'}
+            - {Name: xpagopahelpduid, Type: 'string'}
+            - {Name: mandateid, Type: 'string'}
+            - {Name: message, Type: 'string'}
+            - {Name: logger_name, Type: 'string'}
+            - {Name: level, Type: 'string'}
+            - {Name: trace_id, Type: 'string'}
+            - {Name: tags, Type: 'array<string>'}
+            - {Name: eventtime, Type: 'string'}
+            - {Name: eventname, Type: 'string'}
+            - {Name: bucketfilekey, Type: 'string'}
+            - {Name: file_parquet, Type: 'string'}
+        ViewOriginalText: !Sub
+          - '/* Presto View: ${View} */'
+          - View: !Base64
+              Fn::Sub: |
+                {
+                  "originalSql": "SELECT\n  CASE\n    WHEN logger_name = 'pn-safestorage-logger' THEN\n      CASE\n        WHEN try(from_iso8601_timestamp(eventtime)) IS NOT NULL THEN eventtime\n        WHEN try(from_iso8601_timestamp(\"time\")) IS NOT NULL THEN \"time\"\n      END\n    ELSE coalesce(event_ts, \"time\")\n  END AS event_ts_raw,\n  CAST(\n    CASE\n      WHEN logger_name = 'pn-safestorage-logger' THEN coalesce(\n        try(from_iso8601_timestamp(eventtime)),\n        try(from_iso8601_timestamp(\"time\"))\n      )\n      ELSE try(from_iso8601_timestamp(coalesce(event_ts, \"time\")))\n    END AS timestamp\n  ) AS event_time,\n  CASE WHEN name = 'AUDIT_LOG' THEN 'lambda' ELSE 'microservizio' END AS formato,\n  tier, dt, aud_type, uid, cx_type, cx_id, iun, recipient_id,\n  delegator_id, delegate_id, xpagopahelpduid,\n  nullif(mandateid, 'null') AS mandateid,\n  message, logger_name, level, trace_id, tags,\n  eventtime, eventname, bucketfilekey,\n  \"$path\" AS file_parquet\nFROM ${AuditDatabase}.${AuditTable}",
+                  "catalog": "awsdatacatalog",
+                  "schema": "${AuditDatabase}",
+                  "columns": [
+                    {
+                      "name": "event_ts_raw",
+                      "type": "varchar"
+                    },
+                    {
+                      "name": "event_time",
+                      "type": "timestamp"
+                    },
+                    {
+                      "name": "formato",
+                      "type": "varchar"
+                    },
+                    {
+                      "name": "tier",
+                      "type": "varchar"
+                    },
+                    {
+                      "name": "dt",
+                      "type": "varchar"
+                    },
+                    {
+                      "name": "aud_type",
+                      "type": "varchar"
+                    },
+                    {
+                      "name": "uid",
+                      "type": "varchar"
+                    },
+                    {
+                      "name": "cx_type",
+                      "type": "varchar"
+                    },
+                    {
+                      "name": "cx_id",
+                      "type": "varchar"
+                    },
+                    {
+                      "name": "iun",
+                      "type": "varchar"
+                    },
+                    {
+                      "name": "recipient_id",
+                      "type": "varchar"
+                    },
+                    {
+                      "name": "delegator_id",
+                      "type": "varchar"
+                    },
+                    {
+                      "name": "delegate_id",
+                      "type": "varchar"
+                    },
+                    {
+                      "name": "xpagopahelpduid",
+                      "type": "varchar"
+                    },
+                    {
+                      "name": "mandateid",
+                      "type": "varchar"
+                    },
+                    {
+                      "name": "message",
+                      "type": "varchar"
+                    },
+                    {
+                      "name": "logger_name",
+                      "type": "varchar"
+                    },
+                    {
+                      "name": "level",
+                      "type": "varchar"
+                    },
+                    {
+                      "name": "trace_id",
+                      "type": "varchar"
+                    },
+                    {
+                      "name": "tags",
+                      "type": "array(varchar)"
+                    },
+                    {
+                      "name": "eventtime",
+                      "type": "varchar"
+                    },
+                    {
+                      "name": "eventname",
+                      "type": "varchar"
+                    },
+                    {
+                      "name": "bucketfilekey",
+                      "type": "varchar"
+                    },
+                    {
+                      "name": "file_parquet",
+                      "type": "varchar"
+                    }
+                  ],
+                  "runAsInvoker": true
+                }
+
+  DeliveryStreamLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/kinesisfirehose/${ProjectName}-audit-archive'
+      RetentionInDays: 120
+      KmsKeyId: !GetAtt AuditArchiveKmsKey.Arn
+
+  DeliveryStreamLogStream:
+    Type: AWS::Logs::LogStream
+    Properties:
+      LogGroupName: !Ref DeliveryStreamLogGroup
+      LogStreamName: DestinationDelivery
+
+  DeliveryStreamRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-audit-archive-firehose-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: firehose.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                'sts:ExternalId': !Ref AWS::AccountId
+      Policies:
+        - PolicyName: !Sub '${ProjectName}-audit-archive-delivery-policy'
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: WriteArchive
+                Effect: Allow
+                Action:
+                  - s3:AbortMultipartUpload
+                  - s3:GetBucketLocation
+                  - s3:GetObject
+                  - s3:ListBucket
+                  - s3:ListBucketMultipartUploads
+                  - s3:PutObject
+                Resource:
+                  - !Sub 'arn:aws:s3:::${AuditArchiveBucket}'
+                  - !Sub 'arn:aws:s3:::${AuditArchiveBucket}/*'
+              - Sid: UseArchiveKey
+                Effect: Allow
+                Action:
+                  - kms:GenerateDataKey
+                  - kms:Decrypt
+                Resource: !GetAtt AuditArchiveKmsKey.Arn
+                Condition:
+                  StringEquals:
+                    'kms:ViaService': !Sub 's3.${AWS::Region}.amazonaws.com'
+                  # With S3 Bucket Key enabled the encryption context is the bucket ARN,
+                  # not the object ARN: both forms are needed.
+                  StringLike:
+                    'kms:EncryptionContext:aws:s3:arn':
+                      - !Sub 'arn:aws:s3:::${AuditArchiveBucket}'
+                      - !Sub 'arn:aws:s3:::${AuditArchiveBucket}/*'
+              - Sid: ReadSchema
+                Effect: Allow
+                Action:
+                  - glue:GetTable
+                  - glue:GetTableVersion
+                  - glue:GetTableVersions
+                Resource:
+                  - !Sub 'arn:aws:glue:${AWS::Region}:${AWS::AccountId}:catalog'
+                  - !Sub 'arn:aws:glue:${AWS::Region}:${AWS::AccountId}:database/${AuditDatabase}'
+                  - !Sub 'arn:aws:glue:${AWS::Region}:${AWS::AccountId}:table/${AuditDatabase}/${GlueTableName}'
+              - Sid: ErrorLogs
+                Effect: Allow
+                Action: logs:PutLogEvents
+                Resource: !GetAtt DeliveryStreamLogGroup.Arn
+
+  ###  3. Delivery stream. Source: Direct PUT, written by the account policy.    ###
+  ###     Processors run in this order: decompression -> message extraction ->   ###
+  ###     de-aggregation -> partition keys -> Parquet conversion.                ###
+  ###########################################################################
+  AuditDeliveryStream:
+    Type: AWS::KinesisFirehose::DeliveryStream
+    Properties:
+      DeliveryStreamName: !Sub '${ProjectName}-audit-archive'
+      DeliveryStreamType: DirectPut
+      DeliveryStreamEncryptionConfigurationInput:
+        KeyType: CUSTOMER_MANAGED_CMK
+        KeyARN: !GetAtt AuditArchiveKmsKey.Arn
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref EnvironmentType
+        - Key: Microservice
+          Value: pn-infra-logs
+      ExtendedS3DestinationConfiguration:
+        BucketARN: !Sub 'arn:aws:s3:::${AuditArchiveBucket}'
+        RoleARN: !GetAtt DeliveryStreamRole.Arn
+        # Layout: audit/tier=AUDIT10Y/dt=2026-11-12/<file>.parquet
+        Prefix: !Sub '${DataPrefix}/tier=!{partitionKeyFromQuery:tier}/dt=!{partitionKeyFromQuery:dt}/'
+        # Records that cannot be processed or converted: same locked bucket, as received.
+        # The retention state machine extends this prefix to the 10Y retention.
+        ErrorOutputPrefix: 'errors/!{firehose:error-output-type}/dt=!{timestamp:yyyy-MM-dd}/'
+        BufferingHints:
+          SizeInMBs: !Ref BufferSizeMiB
+          IntervalInSeconds: !Ref BufferIntervalSeconds
+        # UNCOMPRESSED is mandatory with data format conversion: compression is inside Parquet.
+        CompressionFormat: UNCOMPRESSED
+        EncryptionConfiguration:
+          KMSEncryptionConfig:
+            AWSKMSKeyARN: !GetAtt AuditArchiveKmsKey.Arn
+        S3BackupMode: Disabled
+        DynamicPartitioningConfiguration:
+          Enabled: true
+          RetryOptions:
+            DurationInSeconds: 300
+        ProcessingConfiguration:
+          Enabled: true
+          Processors:
+            - Type: Decompression
+              Parameters:
+                - ParameterName: CompressionFormat
+                  ParameterValue: GZIP
+            - Type: CloudWatchLogProcessing
+              Parameters:
+                # Drops the CloudWatch envelope (owner, logGroup, logStream, id, timestamp):
+                # only the message, i.e. the event as written by the producer, is kept.
+                - ParameterName: DataMessageExtraction
+                  ParameterValue: 'true'
+            - Type: RecordDeAggregation
+              Parameters:
+                - ParameterName: SubRecordType
+                  ParameterValue: DELIMITED
+                # "Cg==" is "\n" in base64. Documented limit: 500 sub-records per record;
+                # a larger record goes to the error prefix as a whole.
+                - ParameterName: Delimiter
+                  ParameterValue: Cg==
+            - Type: MetadataExtraction
+              Parameters:
+                - ParameterName: JsonParsingEngine
+                  ParameterValue: JQ-1.6
+                # tier: explicit longest-retention precedence, independent of tag order.
+                # dt: valid UTC event date on or after ProjectionStartDate only. Invalid,
+                # non-UTC, pre-bound or future timestamps and malformed/missing tier arrays
+                # raise error() and go to errors/processing-failed.
+                - ParameterName: MetadataExtractionQuery
+                  ParameterValue: !Sub >-
+                    (."@timestamp" // .time // "") as $ts | (.tags // []) as $tags |
+                    if ((try ($ts | test("^[0-9]{4}-(0[1-9]|1[0-2])-([0-2][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\\.[0-9]{1,9})?Z$")) catch false)
+                    and (try (($ts | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601) as $event_epoch |
+                    (($event_epoch | strftime("%Y-%m-%d")) == $ts[0:10] and $event_epoch <= (now + ${MaximumFutureSkewSeconds})
+                    and $ts[0:10] >= "${ProjectionStartDate}")) catch false))
+                    then (if ($tags | type) != "array" then error("audit tags must be an array") else
+                    {tier: (if (($tags | index("AUDIT10Y")) != null) then "AUDIT10Y"
+                    elif (($tags | index("AUDIT5Y")) != null) then "AUDIT5Y"
+                    elif (($tags | index("AUDIT2Y")) != null) then "AUDIT2Y"
+                    else error("missing valid audit retention tier") end), dt: $ts[0:10]} end)
+                    else error("invalid, non-UTC, pre-projection or future audit timestamp") end
+        DataFormatConversionConfiguration:
+          Enabled: true
+          InputFormatConfiguration:
+            Deserializer:
+              OpenXJsonSerDe:
+                # Case sensitive: JSON objects kept as text (userIdentity, event, result) keep
+                # their original keys. Consequence: every JSON key containing uppercase letters
+                # must be mapped here to its (lowercase) Glue column, or it is dropped.
+                CaseInsensitive: false
+                ConvertDotsInJsonKeysToUnderscores: false
+                ColumnToJsonKeyMappings:
+                  event_ts: '@timestamp'
+                  version: '@version'
+                  aws_xray_trace_id: 'AWS-XRAY-TRACE-ID'
+                  eventtime: 'eventTime'
+                  eventid: 'eventID'
+                  eventname: 'eventName'
+                  requestid: 'requestID'
+                  bucketfilekey: 'bucketFileKey'
+                  requestsignedheaders: 'requestSignedHeaders'
+                  requestsigningalgorithm: 'requestSigningAlgorithm'
+                  requestdate: 'requestDate'
+                  ctx_awsmessageid: 'ctx_awsMessageId'
+                  traceid: 'traceId'
+                  spanid: 'spanId'
+                  xpagopahelpduid: 'xPagopaHelpdUid'
+                  eventsource: 'eventSource'
+                  awsregion: 'awsRegion'
+                  functionarn: 'functionArn'
+                  useridentity: 'userIdentity'
+          OutputFormatConfiguration:
+            Serializer:
+              ParquetSerDe:
+                Compression: SNAPPY
+                EnableDictionaryCompression: true
+                WriterVersion: V2
+          SchemaConfiguration:
+            CatalogId: !Ref AWS::AccountId
+            Region: !Ref AWS::Region
+            DatabaseName: !Ref AuditDatabase
+            TableName: !Ref AuditTable
+            RoleARN: !GetAtt DeliveryStreamRole.Arn
+            # LATEST: Firehose re-reads the table on every change. Adding a column does not
+            # require touching the delivery stream.
+            VersionId: LATEST
+        CloudWatchLoggingOptions:
+          Enabled: true
+          LogGroupName: !Ref DeliveryStreamLogGroup
+          LogStreamName: !Ref DeliveryStreamLogStream
+
+  ###  4. CloudWatch Logs -> Firehose: role and account-level subscription     ###
+  ###     filter policy. The pattern selects JSON events with an AUDITnY tag;   ###
+  ###     application logs of the same log groups are not sent.                 ###
+  ###########################################################################
+  LogsToDeliveryStreamRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-audit-archive-logs-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: !Sub 'logs.${AWS::Region}.amazonaws.com'
+            Action: sts:AssumeRole
+            Condition:
+              StringLike:
+                'aws:SourceArn': !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:*'
+      Policies:
+        - PolicyName: !Sub '${ProjectName}-audit-archive-logs-policy'
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - firehose:PutRecord
+                  - firehose:PutRecordBatch
+                Resource: !GetAtt AuditDeliveryStream.Arn
+              # The stream is encrypted with the archive key: Firehose checks on every
+              # PutRecord that the caller can use the key. Without this statement the
+              # account policy cannot be created ("Could not deliver test message").
+              - Effect: Allow
+                Action:
+                  - kms:GenerateDataKey
+                  - kms:Decrypt
+                Resource: !GetAtt AuditArchiveKmsKey.Arn
+
+  AuditSubscriptionFilterPolicy:
+    Type: AWS::Logs::AccountPolicy
+    Condition: CreateAccountPolicy
+    DependsOn: [RetentionRule, AuditArchiveBucketPolicy, ErrorPrefixNotificationRule]
+    Properties:
+      PolicyName: !Sub '${ProjectName}-audit-archive'
+      PolicyType: SUBSCRIPTION_FILTER_POLICY
+      Scope: ALL
+      SelectionCriteria: !If [HasSelectionCriteria, !Ref AccountPolicySelectionCriteria, !Ref 'AWS::NoValue']
+      PolicyDocument: !Sub '{"DestinationArn":"${AuditDeliveryStream.Arn}","RoleArn":"${LogsToDeliveryStreamRole.Arn}","FilterPattern":"{ $.tags[*] = \"AUDIT2Y\" || $.tags[*] = \"AUDIT5Y\" || $.tags[*] = \"AUDIT10Y\" }"}'
+
+  ###  5. Retention per tier: EventBridge "Object Created" on the 5Y, 10Y and  ###
+  ###     errors/ prefixes -> state machine calling s3:PutObjectRetention.      ###
+  ###     The role has that permission only: it can extend, never shorten,     ###
+  ###     never read or delete. Expiry is computed from the event date (dt in  ###
+  ###     the key) and never set below the bucket default retention.           ###
+  ###########################################################################
+  RetentionStateMachineLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/vendedlogs/states/${ProjectName}-audit-archive-retention'
+      RetentionInDays: 120
+      KmsKeyId: !GetAtt AuditArchiveKmsKey.Arn
+
+  RetentionStateMachineRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-audit-archive-retention-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: states.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                'aws:SourceAccount': !Ref AWS::AccountId
+              ArnEquals:
+                'aws:SourceArn': !Sub 'arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:stateMachine:${ProjectName}-audit-archive-retention'
+      Policies:
+        - PolicyName: !Sub '${ProjectName}-audit-archive-retention-policy'
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: OnlyPutObjectRetention
+                Effect: Allow
+                Action: s3:PutObjectRetention
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:s3:::${AuditArchiveBucket}/${DataPrefix}/tier=AUDIT5Y/*'
+                  - !Sub 'arn:${AWS::Partition}:s3:::${AuditArchiveBucket}/${DataPrefix}/tier=AUDIT10Y/*'
+                  - !Sub 'arn:${AWS::Partition}:s3:::${AuditArchiveBucket}/errors/*'
+              - Sid: ExecutionLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogDelivery
+                  - logs:GetLogDelivery
+                  - logs:UpdateLogDelivery
+                  - logs:DeleteLogDelivery
+                  - logs:ListLogDeliveries
+                  - logs:PutResourcePolicy
+                  - logs:DescribeResourcePolicies
+                  - logs:DescribeLogGroups
+                  - logs:PutLogEvents
+                  - logs:CreateLogStream
+                Resource: '*'
+
+  RetentionStateMachine:
+    Type: AWS::StepFunctions::StateMachine
+    Properties:
+      StateMachineName: !Sub '${ProjectName}-audit-archive-retention'
+      StateMachineType: STANDARD
+      RoleArn: !GetAtt RetentionStateMachineRole.Arn
+      LoggingConfiguration:
+        Level: ERROR
+        IncludeExecutionData: true
+        Destinations:
+          - CloudWatchLogsLogGroup:
+              LogGroupArn: !GetAtt RetentionStateMachineLogGroup.Arn
+      DefinitionString: !Sub
+        - |
+          {
+            "Comment": "The requested 5Y/10Y horizon starts from the producer UTC event date, pending PagoPA approval. The bucket default starts at object creation and is a non-shortening floor. STANDARD uses the end of the calendar anniversary because the key retains the date, not the exact timestamp; SHORT_TERM uses short test intervals.",
+            "QueryLanguage": "JSONata",
+            "StartAt": "ValidateRetentionDate",
+            "TimeoutSeconds": 300,
+            "States": {
+              "ValidateRetentionDate": {
+                "Type": "Choice",
+                "Choices": [
+                  {
+                    "Condition": "{% ( $k := $states.input.detail.object.key; $matches := $match($k, /dt=(\\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\\d|3[01]))/); $count($matches) = 1 and $substring($fromMillis($toMillis($matches[0].groups[0] & 'T00:00:00.000Z')), 0, 10) = $matches[0].groups[0] and $toMillis($matches[0].groups[0] & 'T00:00:00.000Z') <= $toMillis($now()) + ${MaximumFutureSkewSeconds} * 1000 ) %}",
+                    "Next": "ExtendRetention"
+                  }
+                ],
+                "Default": "RejectInvalidRetentionDate"
+              },
+              "RejectInvalidRetentionDate": {
+                "Type": "Fail",
+                "Error": "InvalidRetentionDate",
+                "Cause": "Object key has a missing, invalid or future UTC retention date"
+              },
+              "ExtendRetention": {
+                "Type": "Task",
+                "Resource": "arn:aws:states:::aws-sdk:s3:putObjectRetention",
+                "Arguments": {
+                  "Bucket": "{% $states.input.detail.bucket.name %}",
+                  "Key": "{% $states.input.detail.object.key %}",
+                  "VersionId": "{% $states.input.detail.object.`version-id` %}",
+                  "Retention": {
+                    "Mode": "${AuditArchiveObjectLockMode}",
+                    "RetainUntilDate": "{% ( $k := $states.input.detail.object.key; $dt := $match($k, /dt=(\\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\\d|3[01]))/)[0].groups[0]; $parts := $split($dt, '-'); $is10y := $contains($k, 'tier=AUDIT10Y') or $contains($k, 'errors/'); $years := $is10y ? 10 : 5; $days := $is10y ? ${Retention10YDays} : ${Retention5YDays}; $targetYear := $number($parts[0]) + $years; $targetDate := ($parts[1] = '02' and $parts[2] = '29') ? $string($targetYear) & '-03-01' : $string($targetYear) & '-' & $parts[1] & '-' & $parts[2]; $calendarTarget := $toMillis($targetDate & 'T23:59:59.999Z'); $testTarget := $toMillis($now()) + $days * 86400000 + 60000; $requested := '${AuditArchiveRetentionProfile}' = 'STANDARD' ? $calendarTarget : $testTarget; $floor := $toMillis($now()) + ${DefaultRetentionDays} * 86400000 + 60000; $fromMillis($requested > $floor ? $requested : $floor) ) %}"
+                  }
+                },
+                "Retry": [
+                  { "ErrorEquals": ["States.ALL"], "IntervalSeconds": 5, "MaxAttempts": 6, "BackoffRate": 2 }
+                ],
+                "End": true
+              }
+            }
+          }
+        - DefaultRetentionDays: !If [StandardRetention, !FindInMap [RetentionProfiles, Standard, BaseDays], !FindInMap [RetentionProfiles, ShortTerm, BaseDays]]
+          Retention5YDays: !If [StandardRetention, !FindInMap [RetentionProfiles, Standard, FiveDays], !FindInMap [RetentionProfiles, ShortTerm, FiveDays]]
+          Retention10YDays: !If [StandardRetention, !FindInMap [RetentionProfiles, Standard, TenDays], !FindInMap [RetentionProfiles, ShortTerm, TenDays]]
+
+  RetentionEventsRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-audit-archive-retention-events-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                'aws:SourceAccount': !Ref AWS::AccountId
+              ArnEquals:
+                'aws:SourceArn': !Sub 'arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:rule/${ProjectName}-audit-archive-retention'
+      Policies:
+        - PolicyName: !Sub '${ProjectName}-audit-archive-retention-events-policy'
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: states:StartExecution
+                Resource: !GetAtt RetentionStateMachine.Arn
+
+  # Events that EventBridge cannot deliver to the state machine within 24 hours land here,
+  # so that no object silently keeps the default retention (alarm below).
+  RetentionDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub '${ProjectName}-audit-archive-retention-dlq'
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+
+  RetentionDeadLetterQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues: [!Ref RetentionDeadLetterQueue]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt RetentionDeadLetterQueue.Arn
+            Condition:
+              ArnEquals:
+                'aws:SourceArn': !GetAtt RetentionRule.Arn
+
+  RetentionRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub '${ProjectName}-audit-archive-retention'
+      Description: New AUDIT5Y, AUDIT10Y and errors/ objects of the audit archive -> retention state machine
+      State: ENABLED
+      EventPattern:
+        source: [aws.s3]
+        detail-type: ['Object Created']
+        detail:
+          bucket:
+            name: [!Ref AuditArchiveBucket]
+          object:
+            key:
+              - prefix: !Sub '${DataPrefix}/tier=AUDIT5Y/'
+              - prefix: !Sub '${DataPrefix}/tier=AUDIT10Y/'
+              - prefix: 'errors/'
+      Targets:
+        - Id: retention-state-machine
+          Arn: !GetAtt RetentionStateMachine.Arn
+          RoleArn: !GetAtt RetentionEventsRole.Arn
+          RetryPolicy:
+            MaximumRetryAttempts: 185
+            MaximumEventAgeInSeconds: 86400
+          DeadLetterConfig:
+            Arn: !GetAtt RetentionDeadLetterQueue.Arn
+
+  ###  6. Alarms (AlarmSNSTopicArn) and warnings (WarningSNSTopicArn).         ###
+  ###     Every file written to errors/ is notified by an EventBridge rule:    ###
+  ###     it also covers errors without a dedicated Firehose metric            ###
+  ###     (de-aggregation over 500 events, metadata extraction).               ###
+  ###########################################################################
+  WarningNotificationDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub '${ProjectName}-audit-archive-warning-dlq'
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+
+  WarningNotificationDeadLetterQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues: [!Ref WarningNotificationDeadLetterQueue]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt WarningNotificationDeadLetterQueue.Arn
+            Condition:
+              ArnEquals:
+                'aws:SourceArn': !Sub 'arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:rule/${ProjectName}-audit-archive-errors'
+
+  ErrorPrefixNotificationRule:
+    Type: AWS::Events::Rule
+    DependsOn: WarningNotificationDeadLetterQueuePolicy
+    Properties:
+      Name: !Sub '${ProjectName}-audit-archive-errors'
+      Description: A record that could not be processed or converted was written to the error prefix of the audit archive
+      State: ENABLED
+      EventPattern:
+        source: [aws.s3]
+        detail-type: ['Object Created']
+        detail:
+          bucket:
+            name: [!Ref AuditArchiveBucket]
+          object:
+            key:
+              - prefix: 'errors/'
+      Targets:
+        - Id: warning-topic
+          Arn: !Ref WarningSNSTopicArn
+          RetryPolicy:
+            MaximumRetryAttempts: 185
+            MaximumEventAgeInSeconds: 86400
+          DeadLetterConfig:
+            Arn: !GetAtt WarningNotificationDeadLetterQueue.Arn
+          InputTransformer:
+            InputPathsMap:
+              size: '$.detail.object.size'
+            InputTemplate: '{"eventType":"report","producer":"pn-audit-archive","title":"Audit record delivered to error prefix","data":{"metrics":{"bytes":<size>}}}'
+
+  AuditCanaryLogGroup:
+    Type: AWS::Logs::LogGroup
+    Condition: CreateAccountPolicy
+    Properties:
+      LogGroupName: !Sub '/aws/audit-archive/${ProjectName}-audit-archive-canary'
+      RetentionInDays: 30
+      KmsKeyId: !GetAtt AuditArchiveKmsKey.Arn
+
+  AuditCanaryLogResourcePolicy:
+    Type: AWS::Logs::ResourcePolicy
+    Condition: CreateAccountPolicy
+    Properties:
+      PolicyName: !Sub '${ProjectName}-audit-archive-canary-events'
+      PolicyDocument: !Sub |
+        {"Version":"2012-10-17","Statement":[{"Sid":"AllowEventBridgeCanary","Effect":"Allow","Principal":{"Service":"events.amazonaws.com"},"Action":["logs:CreateLogStream","logs:PutLogEvents"],"Resource":"${AuditCanaryLogGroup.Arn}","Condition":{"StringEquals":{"aws:SourceAccount":"${AWS::AccountId}"},"ArnEquals":{"aws:SourceArn":"arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:rule/${ProjectName}-audit-archive-canary"}}}]}
+
+  AuditCanaryRule:
+    Type: AWS::Events::Rule
+    Condition: CreateAccountPolicy
+    DependsOn: AuditCanaryLogResourcePolicy
+    Properties:
+      Name: !Sub '${ProjectName}-audit-archive-canary'
+      Description: Known audit heartbeat used to detect zero ingress and absent archive delivery
+      ScheduleExpression: !Ref CanaryScheduleExpression
+      State: ENABLED
+      Targets:
+        - Id: canary-log-group
+          Arn: !GetAtt AuditCanaryLogGroup.Arn
+          InputTransformer:
+            InputPathsMap:
+              event_time: '$.time'
+            # Il target CloudWatch Logs accetta solo la forma di PutLogEvents: {"timestamp","message"}.
+            # L'evento audit va dentro "message" come stringa JSON; il placeholder tra \" (verificato il 17/11).
+            InputTemplate: '{"timestamp":<event_time>,"message":"{\"@timestamp\":\"<event_time>\",\"message\":\"[AUD_CANARY] SUCCESS - audit archive heartbeat\",\"logger_name\":\"pn-audit-archive-canary\",\"tags\":[\"AUDIT2Y\"]}"}'
+
+  LogsDeliveryErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: CreateAccountPolicy
+    Properties:
+      AlarmName: !Sub '${ProjectName}-audit-archive-logs-delivery-errors'
+      AlarmDescription: CloudWatch Logs could not forward audit events to Firehose
+      Namespace: AWS/Logs
+      MetricName: DeliveryErrors
+      Dimensions:
+        - Name: PolicyLevel
+          Value: AccountPolicy
+        - Name: DestinationType
+          Value: Firehose
+        - Name: FilterName
+          Value: !Sub '${ProjectName}-audit-archive'
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmSNSTopicArn]
+
+  LogsDeliveryThrottlingAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: CreateAccountPolicy
+    Properties:
+      AlarmName: !Sub '${ProjectName}-audit-archive-logs-delivery-throttling'
+      AlarmDescription: CloudWatch Logs was throttled while forwarding audit events to Firehose
+      Namespace: AWS/Logs
+      MetricName: DeliveryThrottling
+      Dimensions:
+        - Name: PolicyLevel
+          Value: AccountPolicy
+        - Name: DestinationType
+          Value: Firehose
+        - Name: FilterName
+          Value: !Sub '${ProjectName}-audit-archive'
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref WarningSNSTopicArn]
+
+  ZeroIngressAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: CreateAccountPolicy
+    Properties:
+      AlarmName: !Sub '${ProjectName}-audit-archive-zero-ingress'
+      AlarmDescription: No bytes reached Firehose despite the scheduled audit canary
+      Metrics:
+        - Id: filled
+          Label: Incoming bytes with missing periods filled as zero
+          Expression: FILL(m1, 0)
+          ReturnData: true
+        - Id: m1
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/Firehose
+              MetricName: IncomingBytes
+              Dimensions:
+                - Name: DeliveryStreamName
+                  Value: !Ref AuditDeliveryStream
+            Period: 900
+            Stat: Sum
+      EvaluationPeriods: 2
+      DatapointsToAlarm: 2
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions: [!Ref AlarmSNSTopicArn]
+      OKActions: [!Ref AlarmSNSTopicArn]
+
+  ArchiveHeartbeatAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: CreateAccountPolicy
+    Properties:
+      AlarmName: !Sub '${ProjectName}-audit-archive-heartbeat-absent'
+      AlarmDescription: No record reached S3 despite the scheduled audit canary
+      Metrics:
+        - Id: filled
+          Label: S3 delivery records with missing periods filled as zero
+          Expression: FILL(m1, 0)
+          ReturnData: true
+        - Id: m1
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/Firehose
+              MetricName: DeliveryToS3.Records
+              Dimensions:
+                - Name: DeliveryStreamName
+                  Value: !Ref AuditDeliveryStream
+            Period: 1800
+            Stat: Sum
+      EvaluationPeriods: 2
+      DatapointsToAlarm: 2
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions: [!Ref AlarmSNSTopicArn]
+      OKActions: [!Ref AlarmSNSTopicArn]
+
+  RetentionRuleFailedInvocationsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-audit-archive-retention-event-failed'
+      AlarmDescription: EventBridge failed to invoke the retention state machine
+      Namespace: AWS/Events
+      MetricName: FailedInvocations
+      Dimensions:
+        - Name: RuleName
+          Value: !Ref RetentionRule
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmSNSTopicArn]
+
+  RetentionRuleFailedDlqAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-audit-archive-retention-dlq-delivery-failed'
+      AlarmDescription: EventBridge could not send a failed retention invocation to its DLQ
+      Namespace: AWS/Events
+      MetricName: InvocationsFailedToBeSentToDlq
+      Dimensions:
+        - Name: RuleName
+          Value: !Ref RetentionRule
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmSNSTopicArn]
+
+  ErrorNotificationFailedInvocationsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-audit-archive-error-notification-failed'
+      AlarmDescription: EventBridge failed to publish an error-prefix warning
+      Namespace: AWS/Events
+      MetricName: FailedInvocations
+      Dimensions:
+        - Name: RuleName
+          Value: !Ref ErrorPrefixNotificationRule
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmSNSTopicArn]
+
+  ErrorNotificationFailedDlqAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-audit-archive-error-notification-dlq-failed'
+      AlarmDescription: EventBridge could not send a failed warning publication to its DLQ
+      Namespace: AWS/Events
+      MetricName: InvocationsFailedToBeSentToDlq
+      Dimensions:
+        - Name: RuleName
+          Value: !Ref ErrorPrefixNotificationRule
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmSNSTopicArn]
+
+  WarningNotificationDeadLetterAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-audit-archive-warning-dlq'
+      AlarmDescription: A warning for an error object or KMS protection event is waiting in the DLQ
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt WarningNotificationDeadLetterQueue.QueueName
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmSNSTopicArn]
+
+  DataFreshnessAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-audit-archive-data-freshness'
+      AlarmDescription: The oldest record in the Firehose buffer is older than twice the delivery interval
+      Namespace: AWS/Firehose
+      MetricName: DeliveryToS3.DataFreshness
+      Dimensions:
+        - Name: DeliveryStreamName
+          Value: !Ref AuditDeliveryStream
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 3
+      Threshold: !Ref DataFreshnessThresholdSeconds
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmSNSTopicArn]
+      OKActions: [!Ref AlarmSNSTopicArn]
+
+  DeliverySuccessAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-audit-archive-delivery-success'
+      AlarmDescription: Failed deliveries to S3 in the last 15 minutes
+      Namespace: AWS/Firehose
+      MetricName: DeliveryToS3.Success
+      Dimensions:
+        - Name: DeliveryStreamName
+          Value: !Ref AuditDeliveryStream
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 3
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmSNSTopicArn]
+      OKActions: [!Ref AlarmSNSTopicArn]
+
+  FailedConversionAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-audit-archive-failed-conversion'
+      AlarmDescription: Records that could not be converted to Parquet, written to the error prefix
+      Namespace: AWS/Firehose
+      MetricName: FailedConversion.Records
+      Dimensions:
+        - Name: DeliveryStreamName
+          Value: !Ref AuditDeliveryStream
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref WarningSNSTopicArn]
+
+  ThrottledRecordsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-audit-archive-throttled'
+      AlarmDescription: "Direct PUT above the delivery stream quota (1 MiB/s). CloudWatch Logs retries; consider a quota increase."
+      Namespace: AWS/Firehose
+      MetricName: ThrottledRecords
+      Dimensions:
+        - Name: DeliveryStreamName
+          Value: !Ref AuditDeliveryStream
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref WarningSNSTopicArn]
+
+  PartitionCountAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-audit-archive-partition-count'
+      AlarmDescription: Active partitions close to the quota of 500 (about 6 expected)
+      Namespace: AWS/Firehose
+      MetricName: PartitionCount
+      Dimensions:
+        - Name: DeliveryStreamName
+          Value: !Ref AuditDeliveryStream
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 400
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref WarningSNSTopicArn]
+
+  RetentionFailedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-audit-archive-retention-failed'
+      AlarmDescription: Failed executions of the retention state machine, an object kept the default retention
+      Namespace: AWS/States
+      MetricName: ExecutionsFailed
+      Dimensions:
+        - Name: StateMachineArn
+          Value: !GetAtt RetentionStateMachine.Arn
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmSNSTopicArn]
+
+  RetentionTimedOutAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-audit-archive-retention-timed-out'
+      AlarmDescription: Timed out executions of the retention state machine require redrive
+      Namespace: AWS/States
+      MetricName: ExecutionsTimedOut
+      Dimensions:
+        - Name: StateMachineArn
+          Value: !GetAtt RetentionStateMachine.Arn
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmSNSTopicArn]
+
+  RetentionAbortedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-audit-archive-retention-aborted'
+      AlarmDescription: Aborted executions of the retention state machine require redrive
+      Namespace: AWS/States
+      MetricName: ExecutionsAborted
+      Dimensions:
+        - Name: StateMachineArn
+          Value: !GetAtt RetentionStateMachine.Arn
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmSNSTopicArn]
+
+  RetentionDeadLetterAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-audit-archive-retention-dlq'
+      AlarmDescription: Object Created events not delivered to the retention state machine within 24 hours
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt RetentionDeadLetterQueue.QueueName
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmSNSTopicArn]
+
+Outputs:
+  DeliveryStreamArn:
+    Description: ARN of the audit archive delivery stream
+    Value: !GetAtt AuditDeliveryStream.Arn
+  DeliveryStreamName:
+    Value: !Ref AuditDeliveryStream
+  DeliveryStreamRoleArn:
+    Value: !GetAtt DeliveryStreamRole.Arn
+  GlueDatabaseName:
+    Value: !Ref AuditDatabase
+  GlueTableName:
+    Value: !Ref AuditTable
+  RetentionStateMachineArn:
+    Value: !GetAtt RetentionStateMachine.Arn
+  AccountPolicyName:
+    Value: !If [CreateAccountPolicy, !Sub '${ProjectName}-audit-archive', '']
