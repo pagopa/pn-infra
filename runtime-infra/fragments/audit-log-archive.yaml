@@ -77,26 +77,18 @@ Parameters:
     Type: String
     Default: 'false'
     AllowedValues: ['true', 'false']
-    Description: Create the CloudWatch Logs account-level subscription filter policy only after an explicit approved enablement
+    Description: Enable the CloudWatch Logs account-level subscription filter policy
   CreateSyntheticTestLogGroup:
     Type: String
     Default: 'false'
     AllowedValues: ['true', 'false']
-    Description: Create the Hotfix synthetic-test log group only when the test has been authorized
-  AccountPolicySelectionCriteria:
-    Type: String
-    Default: 'LogGroupName NOT IN ["/aws/kinesisfirehose/pn-audit-archive", "/aws/vendedlogs/states/pn-audit-archive-retention"]'
-    MinLength: 1
-    Description: >
-      Log groups excluded from the account policy. The safe default prevents recursive
-      ingestion of Firehose and Step Functions service logs. The replay log group
-      /aws/audit-archive/pn-audit-archive-reprocess is intentionally not excluded.
+    Description: Create the optional synthetic audit log group outside production
 
 Rules:
   AuditArchiveProjectNameGuard:
     Assertions:
       - Assert: !Equals [!Ref ProjectName, pn]
-        AssertDescription: This release supports the audit archive only for ProjectName=pn
+        AssertDescription: The audit archive requires ProjectName to be pn.
   StandardOnlyInProduction:
     RuleCondition: !Equals [!Ref AuditArchiveRetentionProfile, STANDARD]
     Assertions:
@@ -108,7 +100,7 @@ Rules:
           - !And
             - !Equals [!Ref CreateSyntheticTestLogGroup, 'true']
             - !Equals [!Ref EnvironmentType, prod]
-        AssertDescription: La creazione del log group sintetico in produzione e' vietata; ogni eccezione richiede una decisione esplicita. [TBD - requires stakeholder input]
+        AssertDescription: The synthetic audit log group cannot be created in production.
 
 Mappings:
   RetentionProfiles:
@@ -118,7 +110,6 @@ Mappings:
 Conditions:
   StandardRetention: !Equals [!Ref AuditArchiveRetentionProfile, STANDARD]
   CreateAccountPolicy: !Equals [!Ref AccountPolicyEnabled, 'true']
-  HasSelectionCriteria: !Not [!Equals [!Ref AccountPolicySelectionCriteria, '']]
   CreateSyntheticTestLogGroupCondition: !Equals [!Ref CreateSyntheticTestLogGroup, 'true']
 
 Resources:
@@ -136,7 +127,7 @@ Resources:
           - Sid: Allow data account to do everything
             Effect: Allow
             Principal:
-              AWS: !Sub arn:aws:iam::${AWS::AccountId}:root
+              AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root'
             Action:
               - "kms:Create*"
               - "kms:Describe*"
@@ -157,7 +148,7 @@ Resources:
             Effect: Allow
             Principal:
               AWS:
-                - !Sub arn:aws:iam::${AWS::AccountId}:root
+                - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root'
             Action:
               - kms:Encrypt
               - kms:Decrypt
@@ -165,8 +156,7 @@ Resources:
               - kms:GenerateDataKey*
               - kms:DescribeKey
             Resource: "*"
-          # The Firehose error log group and the retention state machine log group are
-          # encrypted with this key (fragments/audit-log-archive.yaml).
+          # Restrict CloudWatch Logs encryption to archive log groups.
           - Sid: Allow CloudWatch Logs to use the key for the archive log groups
             Effect: Allow
             Principal:
@@ -277,29 +267,29 @@ Resources:
             Effect: Deny
             Principal: '*'
             Action: s3:BypassGovernanceRetention
-            Resource: !Sub 'arn:${AWS::Partition}:s3:::${ProjectName}-audit-archive-${AWS::Region}-${AWS::AccountId}-${BucketSuffix}/*'
+            Resource: !Sub '${AuditArchiveBucket.Arn}/*'
           - Sid: DenyWritesExceptFirehose
             Effect: Deny
             Principal: '*'
             Action: s3:PutObject
-            Resource: !Sub 'arn:${AWS::Partition}:s3:::${ProjectName}-audit-archive-${AWS::Region}-${AWS::AccountId}-${BucketSuffix}/*'
+            Resource: !Sub '${AuditArchiveBucket.Arn}/*'
             Condition:
               ArnNotLike:
-                'aws:PrincipalArn': !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ProjectName}-audit-archive-firehose-role'
+                'aws:PrincipalArn': !GetAtt DeliveryStreamRole.Arn
           - Sid: DenyDeletes
             Effect: Deny
             Principal: '*'
             Action:
               - s3:DeleteObject
               - s3:DeleteObjectVersion
-            Resource: !Sub 'arn:${AWS::Partition}:s3:::${ProjectName}-audit-archive-${AWS::Region}-${AWS::AccountId}-${BucketSuffix}/*'
+            Resource: !Sub '${AuditArchiveBucket.Arn}/*'
           - Sid: DenyInsecureTransport
             Effect: Deny
             Principal: '*'
             Action: 's3:*'
             Resource:
-              - !Sub 'arn:${AWS::Partition}:s3:::${ProjectName}-audit-archive-${AWS::Region}-${AWS::AccountId}-${BucketSuffix}'
-              - !Sub 'arn:${AWS::Partition}:s3:::${ProjectName}-audit-archive-${AWS::Region}-${AWS::AccountId}-${BucketSuffix}/*'
+              - !GetAtt AuditArchiveBucket.Arn
+              - !Sub '${AuditArchiveBucket.Arn}/*'
             Condition:
               Bool:
                 'aws:SecureTransport': 'false'
@@ -491,11 +481,8 @@ Resources:
             SerializationLibrary: org.apache.hadoop.hive.ql.io.parquet.serde.ParquetHiveSerDe
             Parameters:
               serialization.format: '1'
-          # 69 columns (schema v2, 2026-11-10: field census of production 2026-11-04 plus the
-          # reference JSON). Type string wherever the JSON is not certainly numeric ("level" is
-          # "INFO" in the microservices and 30 in the Lambdas). Glue lowercases column names:
-          # JSON keys with uppercase letters or special characters are mapped column -> key in the
-          # OpenX deserializer of the delivery stream (ColumnToJsonKeyMappings).
+          # Some producers emit level as a string and others as a number.
+          # ColumnToJsonKeyMappings maps lowercase Glue columns to original JSON keys.
           Columns:
             - {Name: event_ts, Type: string, Comment: 'From @timestamp (Java microservices). ISO 8601 UTC.'}
             - {Name: time, Type: string, Comment: 'Event time of the Lambda functions (pino). ISO 8601 UTC.'}
@@ -563,12 +550,11 @@ Resources:
             - {Name: eventsource, Type: string, Comment: 'From eventSource.'}
             - {Name: awsregion, Type: string, Comment: 'From awsRegion.'}
             - {Name: functionarn, Type: string, Comment: 'From functionArn.'}
-            - {Name: useridentity, Type: string, Comment: 'From userIdentity, CloudTrail object kept as JSON text.'}
-            - {Name: event, Type: string, Comment: 'Object kept as JSON text (diagnostic-compatibility-layer, decommissioned).'}
-            - {Name: result, Type: string, Comment: 'Object kept as JSON text (diagnostic-compatibility-layer, decommissioned).'}
+            - {Name: useridentity, Type: string, Comment: 'CloudTrail identity from userIdentity.'}
+            - {Name: event, Type: string, Comment: 'Diagnostic compatibility layer input payload.'}
+            - {Name: result, Type: string, Comment: 'Diagnostic compatibility layer output payload.'}
 
-  ###  2. Firehose role. The name is fixed: the archive bucket policy          ###
-  ###     (pn-infra-storage) allows writes to this role name only.             ###
+  ###  2. Athena view and Firehose delivery resources.                         ###
   ###########################################################################
   AuditView:
     Type: AWS::Glue::Table
@@ -757,8 +743,8 @@ Resources:
                   - s3:ListBucketMultipartUploads
                   - s3:PutObject
                 Resource:
-                  - !Sub 'arn:aws:s3:::${AuditArchiveBucket}'
-                  - !Sub 'arn:aws:s3:::${AuditArchiveBucket}/*'
+                  - !GetAtt AuditArchiveBucket.Arn
+                  - !Sub '${AuditArchiveBucket.Arn}/*'
               - Sid: UseArchiveKey
                 Effect: Allow
                 Action:
@@ -772,8 +758,8 @@ Resources:
                   # not the object ARN: both forms are needed.
                   StringLike:
                     'kms:EncryptionContext:aws:s3:arn':
-                      - !Sub 'arn:aws:s3:::${AuditArchiveBucket}'
-                      - !Sub 'arn:aws:s3:::${AuditArchiveBucket}/*'
+                      - !GetAtt AuditArchiveBucket.Arn
+                      - !Sub '${AuditArchiveBucket.Arn}/*'
               - Sid: ReadSchema
                 Effect: Allow
                 Action:
@@ -781,9 +767,9 @@ Resources:
                   - glue:GetTableVersion
                   - glue:GetTableVersions
                 Resource:
-                  - !Sub 'arn:aws:glue:${AWS::Region}:${AWS::AccountId}:catalog'
-                  - !Sub 'arn:aws:glue:${AWS::Region}:${AWS::AccountId}:database/${AuditDatabase}'
-                  - !Sub 'arn:aws:glue:${AWS::Region}:${AWS::AccountId}:table/${AuditDatabase}/${GlueTableName}'
+                  - !Sub 'arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:catalog'
+                  - !Sub 'arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:database/${AuditDatabase}'
+                  - !Sub 'arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:table/${AuditDatabase}/${GlueTableName}'
               - Sid: ErrorLogs
                 Effect: Allow
                 Action: logs:PutLogEvents
@@ -809,12 +795,10 @@ Resources:
         - Key: Microservice
           Value: pn-infra-logs
       ExtendedS3DestinationConfiguration:
-        BucketARN: !Sub 'arn:aws:s3:::${AuditArchiveBucket}'
+        BucketARN: !GetAtt AuditArchiveBucket.Arn
         RoleARN: !GetAtt DeliveryStreamRole.Arn
-        # Layout: audit/tier=AUDIT10Y/dt=2026-11-12/<file>.parquet
         Prefix: !Sub '${DataPrefix}/tier=!{partitionKeyFromQuery:tier}/dt=!{partitionKeyFromQuery:dt}/'
-        # Records that cannot be processed or converted: same locked bucket, as received.
-        # The retention state machine extends this prefix to the 10Y retention.
+        # Processing and conversion failures use the longest retention tier.
         ErrorOutputPrefix: 'errors/!{firehose:error-output-type}/dt=!{timestamp:yyyy-MM-dd}/'
         BufferingHints:
           SizeInMBs: !Ref BufferSizeMiB
@@ -938,7 +922,7 @@ Resources:
             Action: sts:AssumeRole
             Condition:
               StringLike:
-                'aws:SourceArn': !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:*'
+                'aws:SourceArn': !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:*'
       Policies:
         - PolicyName: !Sub '${ProjectName}-audit-archive-logs-policy'
           PolicyDocument:
@@ -966,7 +950,8 @@ Resources:
       PolicyName: !Sub '${ProjectName}-audit-archive'
       PolicyType: SUBSCRIPTION_FILTER_POLICY
       Scope: ALL
-      SelectionCriteria: !If [HasSelectionCriteria, !Ref AccountPolicySelectionCriteria, !Ref 'AWS::NoValue']
+      # Exclude delivery and retention logs to prevent loops. Replay logs remain eligible.
+      SelectionCriteria: !Sub 'LogGroupName NOT IN ["${DeliveryStreamLogGroup}", "${RetentionStateMachineLogGroup}"]'
       PolicyDocument: !Sub '{"DestinationArn":"${AuditDeliveryStream.Arn}","RoleArn":"${LogsToDeliveryStreamRole.Arn}","FilterPattern":"{ $.tags[*] = \"AUDIT2Y\" || $.tags[*] = \"AUDIT5Y\" || $.tags[*] = \"AUDIT10Y\" }"}'
 
   ###  5. Retention per tier: EventBridge "Object Created" on the 5Y, 10Y and  ###
@@ -1007,9 +992,9 @@ Resources:
                 Effect: Allow
                 Action: s3:PutObjectRetention
                 Resource:
-                  - !Sub 'arn:${AWS::Partition}:s3:::${AuditArchiveBucket}/${DataPrefix}/tier=AUDIT5Y/*'
-                  - !Sub 'arn:${AWS::Partition}:s3:::${AuditArchiveBucket}/${DataPrefix}/tier=AUDIT10Y/*'
-                  - !Sub 'arn:${AWS::Partition}:s3:::${AuditArchiveBucket}/errors/*'
+                  - !Sub '${AuditArchiveBucket.Arn}/${DataPrefix}/tier=AUDIT5Y/*'
+                  - !Sub '${AuditArchiveBucket.Arn}/${DataPrefix}/tier=AUDIT10Y/*'
+                  - !Sub '${AuditArchiveBucket.Arn}/errors/*'
               - Sid: ExecutionLogs
                 Effect: Allow
                 Action:
@@ -1040,7 +1025,7 @@ Resources:
       DefinitionString: !Sub
         - |
           {
-            "Comment": "The requested 5Y/10Y horizon starts from the producer UTC event date, pending PagoPA approval. The bucket default starts at object creation and is a non-shortening floor. STANDARD uses the end of the calendar anniversary because the key retains the date, not the exact timestamp; SHORT_TERM uses short test intervals.",
+            "Comment": "STANDARD uses the end of the 5- or 10-year UTC anniversary of the event date. SHORT_TERM uses test intervals. The bucket default retention is the minimum.",
             "QueryLanguage": "JSONata",
             "StartAt": "ValidateRetentionDate",
             "TimeoutSeconds": 300,
@@ -1062,7 +1047,7 @@ Resources:
               },
               "ExtendRetention": {
                 "Type": "Task",
-                "Resource": "arn:aws:states:::aws-sdk:s3:putObjectRetention",
+                "Resource": "arn:${AWS::Partition}:states:::aws-sdk:s3:putObjectRetention",
                 "Arguments": {
                   "Bucket": "{% $states.input.detail.bucket.name %}",
                   "Key": "{% $states.input.detail.object.key %}",
