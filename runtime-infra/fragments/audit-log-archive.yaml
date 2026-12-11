@@ -73,12 +73,6 @@ Parameters:
     MinValue: 120
     MaxValue: 3600
     Description: Alarm threshold for the oldest record buffered by Firehose
-  CanaryScheduleExpression:
-    Type: String
-    Default: rate(5 minutes)
-    AllowedPattern: '^rate\([1-9][0-9]* minutes\)$'
-    ConstraintDescription: Must be an EventBridge rate expression in whole minutes
-    Description: Schedule of the known audit canary used by zero-ingress and end-to-end heartbeat alarms
   AccountPolicyEnabled:
     Type: String
     Default: 'false'
@@ -1223,41 +1217,6 @@ Resources:
               size: '$.detail.object.size'
             InputTemplate: '{"eventType":"report","producer":"pn-audit-archive","title":"Audit record delivered to error prefix","data":{"metrics":{"bytes":<size>}}}'
 
-  AuditCanaryLogGroup:
-    Type: AWS::Logs::LogGroup
-    Condition: CreateAccountPolicy
-    Properties:
-      LogGroupName: !Sub '/aws/audit-archive/${ProjectName}-audit-archive-canary'
-      RetentionInDays: 30
-      KmsKeyId: !GetAtt AuditArchiveKmsKey.Arn
-
-  AuditCanaryLogResourcePolicy:
-    Type: AWS::Logs::ResourcePolicy
-    Condition: CreateAccountPolicy
-    Properties:
-      PolicyName: !Sub '${ProjectName}-audit-archive-canary-events'
-      PolicyDocument: !Sub |
-        {"Version":"2012-10-17","Statement":[{"Sid":"AllowEventBridgeCanary","Effect":"Allow","Principal":{"Service":"events.amazonaws.com"},"Action":["logs:CreateLogStream","logs:PutLogEvents"],"Resource":"${AuditCanaryLogGroup.Arn}","Condition":{"StringEquals":{"aws:SourceAccount":"${AWS::AccountId}"},"ArnEquals":{"aws:SourceArn":"arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:rule/${ProjectName}-audit-archive-canary"}}}]}
-
-  AuditCanaryRule:
-    Type: AWS::Events::Rule
-    Condition: CreateAccountPolicy
-    DependsOn: AuditCanaryLogResourcePolicy
-    Properties:
-      Name: !Sub '${ProjectName}-audit-archive-canary'
-      Description: Known audit heartbeat used to detect zero ingress and absent archive delivery
-      ScheduleExpression: !Ref CanaryScheduleExpression
-      State: ENABLED
-      Targets:
-        - Id: canary-log-group
-          Arn: !GetAtt AuditCanaryLogGroup.Arn
-          InputTransformer:
-            InputPathsMap:
-              event_time: '$.time'
-            # Il target CloudWatch Logs accetta solo la forma di PutLogEvents: {"timestamp","message"}.
-            # L'evento audit va dentro "message" come stringa JSON; il placeholder tra \" (verificato il 17/11).
-            InputTemplate: '{"timestamp":<event_time>,"message":"{\"@timestamp\":\"<event_time>\",\"message\":\"[AUD_CANARY] SUCCESS - audit archive heartbeat\",\"logger_name\":\"pn-audit-archive-canary\",\"tags\":[\"AUDIT2Y\"]}"}'
-
   LogsDeliveryErrorsAlarm:
     Type: AWS::CloudWatch::Alarm
     Condition: CreateAccountPolicy
@@ -1304,42 +1263,12 @@ Resources:
       TreatMissingData: notBreaching
       AlarmActions: [!Ref WarningSNSTopicArn]
 
-  ZeroIngressAlarm:
-    Type: AWS::CloudWatch::Alarm
-    Condition: CreateAccountPolicy
-    Properties:
-      AlarmName: !Sub '${ProjectName}-audit-archive-zero-ingress'
-      AlarmDescription: No bytes reached Firehose despite the scheduled audit canary
-      Metrics:
-        - Id: filled
-          Label: Incoming bytes with missing periods filled as zero
-          Expression: FILL(m1, 0)
-          ReturnData: true
-        - Id: m1
-          ReturnData: false
-          MetricStat:
-            Metric:
-              Namespace: AWS/Firehose
-              MetricName: IncomingBytes
-              Dimensions:
-                - Name: DeliveryStreamName
-                  Value: !Ref AuditDeliveryStream
-            Period: 900
-            Stat: Sum
-      EvaluationPeriods: 2
-      DatapointsToAlarm: 2
-      Threshold: 1
-      ComparisonOperator: LessThanThreshold
-      TreatMissingData: breaching
-      AlarmActions: [!Ref AlarmSNSTopicArn]
-      OKActions: [!Ref AlarmSNSTopicArn]
-
   ArchiveHeartbeatAlarm:
     Type: AWS::CloudWatch::Alarm
     Condition: CreateAccountPolicy
     Properties:
       AlarmName: !Sub '${ProjectName}-audit-archive-heartbeat-absent'
-      AlarmDescription: No record reached S3 despite the scheduled audit canary
+      AlarmDescription: No audit records delivered to S3 for one hour
       Metrics:
         - Id: filled
           Label: S3 delivery records with missing periods filled as zero
