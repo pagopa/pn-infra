@@ -1225,29 +1225,6 @@ Resources:
       TreatMissingData: notBreaching
       AlarmActions: [!Ref AlarmSNSTopicArn]
 
-  LogsDeliveryThrottlingAlarm:
-    Type: AWS::CloudWatch::Alarm
-    Condition: CreateAccountPolicy
-    Properties:
-      AlarmName: !Sub '${ProjectName}-audit-archive-logs-delivery-throttling'
-      AlarmDescription: CloudWatch Logs was throttled while forwarding audit events to Firehose
-      Namespace: AWS/Logs
-      MetricName: DeliveryThrottling
-      Dimensions:
-        - Name: PolicyLevel
-          Value: AccountPolicy
-        - Name: DestinationType
-          Value: Firehose
-        - Name: FilterName
-          Value: !Sub '${ProjectName}-audit-archive'
-      Statistic: Sum
-      Period: 300
-      EvaluationPeriods: 1
-      Threshold: 0
-      ComparisonOperator: GreaterThanThreshold
-      TreatMissingData: notBreaching
-      AlarmActions: [!Ref WarningSNSTopicArn]
-
   ArchiveHeartbeatAlarm:
     Type: AWS::CloudWatch::Alarm
     Condition: CreateAccountPolicy
@@ -1387,25 +1364,6 @@ Resources:
       AlarmActions: [!Ref AlarmSNSTopicArn]
       OKActions: [!Ref AlarmSNSTopicArn]
 
-  DeliverySuccessAlarm:
-    Type: AWS::CloudWatch::Alarm
-    Properties:
-      AlarmName: !Sub '${ProjectName}-audit-archive-delivery-success'
-      AlarmDescription: Failed deliveries to S3 in the last 15 minutes
-      Namespace: AWS/Firehose
-      MetricName: DeliveryToS3.Success
-      Dimensions:
-        - Name: DeliveryStreamName
-          Value: !Ref AuditDeliveryStream
-      Statistic: Average
-      Period: 300
-      EvaluationPeriods: 3
-      Threshold: 1
-      ComparisonOperator: LessThanThreshold
-      TreatMissingData: notBreaching
-      AlarmActions: [!Ref AlarmSNSTopicArn]
-      OKActions: [!Ref AlarmSNSTopicArn]
-
   FailedConversionAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
@@ -1442,72 +1400,48 @@ Resources:
       TreatMissingData: notBreaching
       AlarmActions: [!Ref WarningSNSTopicArn]
 
-  PartitionCountAlarm:
-    Type: AWS::CloudWatch::Alarm
-    Properties:
-      AlarmName: !Sub '${ProjectName}-audit-archive-partition-count'
-      AlarmDescription: Active partitions close to the quota of 500 (about 6 expected)
-      Namespace: AWS/Firehose
-      MetricName: PartitionCount
-      Dimensions:
-        - Name: DeliveryStreamName
-          Value: !Ref AuditDeliveryStream
-      Statistic: Maximum
-      Period: 300
-      EvaluationPeriods: 1
-      Threshold: 400
-      ComparisonOperator: GreaterThanThreshold
-      TreatMissingData: notBreaching
-      AlarmActions: [!Ref WarningSNSTopicArn]
-
   RetentionFailedAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
       AlarmName: !Sub '${ProjectName}-audit-archive-retention-failed'
-      AlarmDescription: Failed executions of the retention state machine, an object kept the default retention
-      Namespace: AWS/States
-      MetricName: ExecutionsFailed
-      Dimensions:
-        - Name: StateMachineArn
-          Value: !GetAtt RetentionStateMachine.Arn
-      Statistic: Sum
-      Period: 300
-      EvaluationPeriods: 1
-      Threshold: 0
-      ComparisonOperator: GreaterThanThreshold
-      TreatMissingData: notBreaching
-      AlarmActions: [!Ref AlarmSNSTopicArn]
-
-  RetentionTimedOutAlarm:
-    Type: AWS::CloudWatch::Alarm
-    Properties:
-      AlarmName: !Sub '${ProjectName}-audit-archive-retention-timed-out'
-      AlarmDescription: Timed out executions of the retention state machine require redrive
-      Namespace: AWS/States
-      MetricName: ExecutionsTimedOut
-      Dimensions:
-        - Name: StateMachineArn
-          Value: !GetAtt RetentionStateMachine.Arn
-      Statistic: Sum
-      Period: 300
-      EvaluationPeriods: 1
-      Threshold: 0
-      ComparisonOperator: GreaterThanThreshold
-      TreatMissingData: notBreaching
-      AlarmActions: [!Ref AlarmSNSTopicArn]
-
-  RetentionAbortedAlarm:
-    Type: AWS::CloudWatch::Alarm
-    Properties:
-      AlarmName: !Sub '${ProjectName}-audit-archive-retention-aborted'
-      AlarmDescription: Aborted executions of the retention state machine require redrive
-      Namespace: AWS/States
-      MetricName: ExecutionsAborted
-      Dimensions:
-        - Name: StateMachineArn
-          Value: !GetAtt RetentionStateMachine.Arn
-      Statistic: Sum
-      Period: 300
+      AlarmDescription: Retention state machine executions failed, timed out or aborted
+      Metrics:
+        - Id: unsuccessful
+          Expression: 'failed + timedout + aborted'
+          ReturnData: true
+        - Id: failed
+          MetricStat:
+            Metric:
+              Namespace: AWS/States
+              MetricName: ExecutionsFailed
+              Dimensions:
+                - Name: StateMachineArn
+                  Value: !GetAtt RetentionStateMachine.Arn
+            Stat: Sum
+            Period: 300
+          ReturnData: false
+        - Id: timedout
+          MetricStat:
+            Metric:
+              Namespace: AWS/States
+              MetricName: ExecutionsTimedOut
+              Dimensions:
+                - Name: StateMachineArn
+                  Value: !GetAtt RetentionStateMachine.Arn
+            Stat: Sum
+            Period: 300
+          ReturnData: false
+        - Id: aborted
+          MetricStat:
+            Metric:
+              Namespace: AWS/States
+              MetricName: ExecutionsAborted
+              Dimensions:
+                - Name: StateMachineArn
+                  Value: !GetAtt RetentionStateMachine.Arn
+            Stat: Sum
+            Period: 300
+          ReturnData: false
       EvaluationPeriods: 1
       Threshold: 0
       ComparisonOperator: GreaterThanThreshold
