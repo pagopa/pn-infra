@@ -1,0 +1,39 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Iterator age alarm for a Lambda event source mapping
+
+Parameters:
+  AlarmName:
+    Type: String
+  AlarmSNSTopicArn:
+    Type: String
+  EventSourceMappingUUID:
+    Type: String
+  LagThresholdMillis:
+    Type: Number
+  PeriodSeconds:
+    Type: Number
+  EvaluationPeriods:
+    Type: Number
+  TreatMissingData:
+    Type: String
+    AllowedValues: [breaching, notBreaching, ignore, missing]
+
+Resources:
+  IteratorAgeAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Ref AlarmName
+      AlarmDescription: !Sub "IteratorAge above ${LagThresholdMillis} ms for mapping ${EventSourceMappingUUID}"
+      Namespace: AWS/Lambda
+      MetricName: IteratorAge
+      Dimensions:
+        - Name: EventSourceMappingUUID
+          Value: !Ref EventSourceMappingUUID
+      Statistic: Maximum
+      ComparisonOperator: GreaterThanThreshold
+      Threshold: !Ref LagThresholdMillis
+      Period: !Ref PeriodSeconds
+      EvaluationPeriods: !Ref EvaluationPeriods
+      TreatMissingData: !Ref TreatMissingData
+      AlarmActions: [!Ref AlarmSNSTopicArn]
+      OKActions: [!Ref AlarmSNSTopicArn]

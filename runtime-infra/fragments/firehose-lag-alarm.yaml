@@ -1,0 +1,37 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Kinesis source lag alarm for a Firehose delivery stream
+
+Parameters:
+  AlarmSNSTopicArn:
+    Type: String
+  DeliveryStreamName:
+    Type: String
+  LagThresholdMillis:
+    Type: Number
+  PeriodSeconds:
+    Type: Number
+  EvaluationPeriods:
+    Type: Number
+  TreatMissingData:
+    Type: String
+    AllowedValues: [breaching, notBreaching, ignore, missing]
+
+Resources:
+  FirehoseLagAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${DeliveryStreamName}-KinesisLag-Alarm"
+      AlarmDescription: !Sub "KinesisMillisBehindLatest above ${LagThresholdMillis} ms for ${DeliveryStreamName}"
+      Namespace: AWS/Firehose
+      MetricName: KinesisMillisBehindLatest
+      Dimensions:
+        - Name: DeliveryStreamName
+          Value: !Ref DeliveryStreamName
+      Statistic: Maximum
+      ComparisonOperator: GreaterThanThreshold
+      Threshold: !Ref LagThresholdMillis
+      Period: !Ref PeriodSeconds
+      EvaluationPeriods: !Ref EvaluationPeriods
+      TreatMissingData: !Ref TreatMissingData
+      AlarmActions: [!Ref AlarmSNSTopicArn]
+      OKActions: [!Ref AlarmSNSTopicArn]

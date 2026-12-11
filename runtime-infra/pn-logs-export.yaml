@@ -128,6 +128,23 @@ Parameters:
   EnvironmentType:
     Type: String
 
+  CdcFirehoseLagAlarmThresholdMillis:
+    Type: Number
+    Default: 7200000
+
+  CdcFirehoseLagPeriodSeconds:
+    Type: Number
+    Default: 60
+
+  CdcFirehoseLagAlarmEvaluationPeriods:
+    Type: Number
+    Default: 1
+
+  CdcFirehoseLagTreatMissingData:
+    Type: String
+    Default: notBreaching
+    AllowedValues: [breaching, notBreaching, ignore, missing]
+
   OpensearchIngestionEnabled: 
     Description: Enable Ingestion To Opensearch
     Default: false
@@ -192,6 +209,11 @@ Resources:
         StreamNamePrefix: 'cdcTos3'
         AlarmSNSTopicArn: !Ref AlarmSNSTopicArn
         StreamContent: DYNAMO_CDC
+        DeploymentDomain: CORE
+        CdcFirehoseLagThresholdMillis: !Ref CdcFirehoseLagAlarmThresholdMillis
+        CdcFirehoseLagPeriodSeconds: !Ref CdcFirehoseLagPeriodSeconds
+        CdcFirehoseLagEvaluationPeriods: !Ref CdcFirehoseLagAlarmEvaluationPeriods
+        CdcFirehoseLagTreatMissingData: !Ref CdcFirehoseLagTreatMissingData
         
         PreprocessingStreamNamePrefix: !Ref PreprocessingStreamNamePrefix
         LambdasBucketName: !Ref LambdasBucketName
