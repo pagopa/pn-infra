@@ -27,6 +27,11 @@ Parameters:
     AllowedPattern: '^arn:[^:]+:sns:[^:]+:[0-9]{12}:.+$'
     ConstraintDescription: Must be a non-empty SNS topic ARN
     Description: SNS topic for warnings (failed conversions, throttling, records written to the error prefix)
+  InfraSecTopicArn:
+    Type: String
+    AllowedPattern: '^arn:[^:]+:sns:[^:]+:[0-9]{12}:.+$'
+    ConstraintDescription: Must be a non-empty SNS topic ARN
+    Description: SNS topic for audit archive KMS events
   AuditArchiveObjectLockMode:
     Type: String
     AllowedValues: [GOVERNANCE, COMPLIANCE]
@@ -355,8 +360,8 @@ Resources:
           resources:
             ARN: [!GetAtt AuditArchiveKmsKey.Arn]
       Targets:
-        - Id: warning-topic
-          Arn: !Ref WarningSNSTopicArn
+        - Id: infra-sec-topic
+          Arn: !Ref InfraSecTopicArn
           RetryPolicy:
             MaximumRetryAttempts: 185
             MaximumEventAgeInSeconds: 86400
@@ -365,13 +370,16 @@ Resources:
           InputTransformer:
             InputPathsMap:
               action: '$.detail.eventName'
-            InputTemplate: '{"eventType":"report","producer":"pn-audit-archive","title":"Audit archive KMS protection event","data":{"metrics":{"operation":<action>}}}'
+              user: '$.detail.userIdentity.principalId'
+              time: '$.time'
+              eventId: '$.detail.eventID'
+            InputTemplate: !Sub '"ALERT: Audit archive KMS request - Environment: ${EnvironmentType} - Key: ${AuditArchiveKmsKey.Arn} - Operation: <action> - User: <user> - Time: <time> - CloudTrail Event ID: <eventId> - ACTION REQUIRED: Verify authorization and key availability."'
 
   AuditArchiveKmsProtectionNotificationFailedAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
-      AlarmName: !Sub '${ProjectName}-audit-archive-kms-notification-failed'
-      AlarmDescription: EventBridge failed to publish an audit archive KMS protection warning
+      AlarmName: !Sub '${ProjectName}-audit-archive-kms-notification-failed-alarm'
+      AlarmDescription: EventBridge failed to publish an audit archive KMS event to InfraSec
       Namespace: AWS/Events
       MetricName: FailedInvocations
       Dimensions:
@@ -383,12 +391,12 @@ Resources:
       Threshold: 0
       ComparisonOperator: GreaterThanThreshold
       TreatMissingData: notBreaching
-      AlarmActions: [!Ref WarningSNSTopicArn]
+      AlarmActions: [!Ref AlarmSNSTopicArn]
 
   AuditArchiveKmsProtectionDlqDeliveryFailedAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
-      AlarmName: !Sub '${ProjectName}-audit-archive-kms-dlq-delivery-failed'
+      AlarmName: !Sub '${ProjectName}-audit-archive-kms-dlq-delivery-failed-alarm'
       AlarmDescription: EventBridge failed to write an audit archive KMS event to its DLQ
       Namespace: AWS/Events
       MetricName: InvocationsFailedToBeSentToDlq
@@ -401,12 +409,12 @@ Resources:
       Threshold: 0
       ComparisonOperator: GreaterThanThreshold
       TreatMissingData: notBreaching
-      AlarmActions: [!Ref WarningSNSTopicArn]
+      AlarmActions: [!Ref AlarmSNSTopicArn]
 
   AuditArchiveKmsProtectionDeadLetterAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
-      AlarmName: !Sub '${ProjectName}-audit-archive-kms-warning-dlq'
+      AlarmName: !Sub '${ProjectName}-audit-archive-kms-warning-dlq-alarm'
       AlarmDescription: An audit archive KMS protection event is waiting in the DLQ
       Namespace: AWS/SQS
       MetricName: ApproximateNumberOfMessagesVisible
@@ -419,7 +427,7 @@ Resources:
       Threshold: 0
       ComparisonOperator: GreaterThanThreshold
       TreatMissingData: notBreaching
-      AlarmActions: [!Ref WarningSNSTopicArn]
+      AlarmActions: [!Ref AlarmSNSTopicArn]
 
 
   ReplayLogGroup:
@@ -1226,7 +1234,7 @@ Resources:
     Type: AWS::CloudWatch::Alarm
     Condition: CreateAccountPolicy
     Properties:
-      AlarmName: !Sub '${ProjectName}-audit-archive-logs-delivery-errors'
+      AlarmName: !Sub '${ProjectName}-audit-archive-logs-delivery-errors-alarm'
       AlarmDescription: CloudWatch Logs could not forward audit events to Firehose
       Namespace: AWS/Logs
       MetricName: DeliveryErrors
@@ -1249,7 +1257,7 @@ Resources:
     Type: AWS::CloudWatch::Alarm
     Condition: CreateAccountPolicy
     Properties:
-      AlarmName: !Sub '${ProjectName}-audit-archive-heartbeat-absent'
+      AlarmName: !Sub '${ProjectName}-audit-archive-heartbeat-absent-alarm'
       AlarmDescription: !Sub 'No audit records delivered to S3 for ${HeartbeatEvaluationPeriods} consecutive 30-minute periods'
       Metrics:
         - Id: filled
@@ -1278,7 +1286,7 @@ Resources:
   RetentionRuleFailedInvocationsAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
-      AlarmName: !Sub '${ProjectName}-audit-archive-retention-event-failed'
+      AlarmName: !Sub '${ProjectName}-audit-archive-retention-event-failed-alarm'
       AlarmDescription: EventBridge failed to invoke the retention state machine
       Namespace: AWS/Events
       MetricName: FailedInvocations
@@ -1296,7 +1304,7 @@ Resources:
   RetentionRuleFailedDlqAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
-      AlarmName: !Sub '${ProjectName}-audit-archive-retention-dlq-delivery-failed'
+      AlarmName: !Sub '${ProjectName}-audit-archive-retention-dlq-delivery-failed-alarm'
       AlarmDescription: EventBridge could not send a failed retention invocation to its DLQ
       Namespace: AWS/Events
       MetricName: InvocationsFailedToBeSentToDlq
@@ -1314,7 +1322,7 @@ Resources:
   ErrorNotificationFailedInvocationsAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
-      AlarmName: !Sub '${ProjectName}-audit-archive-error-notification-failed'
+      AlarmName: !Sub '${ProjectName}-audit-archive-error-notification-failed-alarm'
       AlarmDescription: EventBridge failed to publish an error-prefix warning
       Namespace: AWS/Events
       MetricName: FailedInvocations
@@ -1332,7 +1340,7 @@ Resources:
   ErrorNotificationFailedDlqAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
-      AlarmName: !Sub '${ProjectName}-audit-archive-error-notification-dlq-failed'
+      AlarmName: !Sub '${ProjectName}-audit-archive-error-notification-dlq-failed-alarm'
       AlarmDescription: EventBridge could not send a failed warning publication to its DLQ
       Namespace: AWS/Events
       MetricName: InvocationsFailedToBeSentToDlq
@@ -1350,8 +1358,8 @@ Resources:
   WarningNotificationDeadLetterAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
-      AlarmName: !Sub '${ProjectName}-audit-archive-warning-dlq'
-      AlarmDescription: A warning for an error object or KMS protection event is waiting in the DLQ
+      AlarmName: !Sub '${ProjectName}-audit-archive-warning-dlq-alarm'
+      AlarmDescription: An error-prefix notification is waiting in the DLQ
       Namespace: AWS/SQS
       MetricName: ApproximateNumberOfMessagesVisible
       Dimensions:
@@ -1368,7 +1376,7 @@ Resources:
   DataFreshnessAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
-      AlarmName: !Sub '${ProjectName}-audit-archive-data-freshness'
+      AlarmName: !Sub '${ProjectName}-audit-archive-data-freshness-alarm'
       AlarmDescription: !Sub 'Oldest Firehose record exceeds ${DataFreshnessThresholdSeconds} seconds for ${DataFreshnessEvaluationPeriods} consecutive 5-minute periods'
       Namespace: AWS/Firehose
       MetricName: DeliveryToS3.DataFreshness
@@ -1387,7 +1395,7 @@ Resources:
   FailedConversionAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
-      AlarmName: !Sub '${ProjectName}-audit-archive-failed-conversion'
+      AlarmName: !Sub '${ProjectName}-audit-archive-failed-conversion-alarm'
       AlarmDescription: Records that could not be converted to Parquet, written to the error prefix
       Namespace: AWS/Firehose
       MetricName: FailedConversion.Records
@@ -1405,7 +1413,7 @@ Resources:
   ThrottledRecordsAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
-      AlarmName: !Sub '${ProjectName}-audit-archive-throttled'
+      AlarmName: !Sub '${ProjectName}-audit-archive-throttled-alarm'
       AlarmDescription: "Direct PUT above the delivery stream quota (1 MiB/s). CloudWatch Logs retries; consider a quota increase."
       Namespace: AWS/Firehose
       MetricName: ThrottledRecords
@@ -1423,7 +1431,7 @@ Resources:
   RetentionFailedAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
-      AlarmName: !Sub '${ProjectName}-audit-archive-retention-failed'
+      AlarmName: !Sub '${ProjectName}-audit-archive-retention-failed-alarm'
       AlarmDescription: Retention state machine executions failed, timed out or aborted
       Metrics:
         - Id: unsuccessful
@@ -1471,7 +1479,7 @@ Resources:
   RetentionDeadLetterAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
-      AlarmName: !Sub '${ProjectName}-audit-archive-retention-dlq'
+      AlarmName: !Sub '${ProjectName}-audit-archive-retention-dlq-alarm'
       AlarmDescription: Object Created events not delivered to the retention state machine within 24 hours
       Namespace: AWS/SQS
       MetricName: ApproximateNumberOfMessagesVisible
