@@ -146,11 +146,6 @@ Parameters:
     Default: 'false'
     AllowedValues: ['true', 'false']
     Description: Enable the CloudWatch Logs account-level subscription filter policy
-  CreateSyntheticTestLogGroup:
-    Type: String
-    Default: 'false'
-    AllowedValues: ['true', 'false']
-    Description: Create the optional synthetic audit log group outside production
 
 Rules:
   AuditArchiveProjectNameGuard:
@@ -162,13 +157,6 @@ Rules:
     Assertions:
       - Assert: !Equals [!Ref EnvironmentType, prod]
         AssertDescription: STANDARD retention is only available in production.
-  SyntheticTestLogGroupEnvironmentGuard:
-    Assertions:
-      - Assert: !Not
-          - !And
-            - !Equals [!Ref CreateSyntheticTestLogGroup, 'true']
-            - !Equals [!Ref EnvironmentType, prod]
-        AssertDescription: The synthetic audit log group cannot be created in production.
 
 Mappings:
   RetentionProfiles:
@@ -178,7 +166,6 @@ Mappings:
 Conditions:
   StandardRetention: !Equals [!Ref AuditArchiveRetentionProfile, STANDARD]
   CreateAccountPolicy: !Equals [!Ref AccountPolicyEnabled, 'true']
-  CreateSyntheticTestLogGroupCondition: !Equals [!Ref CreateSyntheticTestLogGroup, 'true']
 
 Resources:
   AuditArchiveKmsKey:
@@ -471,21 +458,6 @@ Resources:
       LogGroupName: /aws/audit-archive/pn-audit-archive-reprocess
       KmsKeyId: !GetAtt AuditArchiveKmsKey.Arn
       RetentionInDays: 30
-      Tags:
-        - Key: Project
-          Value: !Ref ProjectName
-        - Key: Environment
-          Value: !Ref EnvironmentType
-
-  SyntheticTestLogGroup:
-    Type: AWS::Logs::LogGroup
-    DeletionPolicy: Retain
-    UpdateReplacePolicy: Retain
-    Condition: CreateSyntheticTestLogGroupCondition
-    Properties:
-      LogGroupName: /aws/audit-archive/pn-audit-archive-test-sintetico
-      KmsKeyId: !GetAtt AuditArchiveKmsKey.Arn
-      RetentionInDays: 7
       Tags:
         - Key: Project
           Value: !Ref ProjectName
@@ -1193,10 +1165,11 @@ Resources:
             Resource: !GetAtt RetentionDeadLetterQueue.Outputs.QueueARN
             Condition:
               ArnEquals:
-                'aws:SourceArn': !GetAtt RetentionRule.Arn
+                'aws:SourceArn': !Sub 'arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:rule/${ProjectName}-audit-archive-retention'
 
   RetentionRule:
     Type: AWS::Events::Rule
+    DependsOn: RetentionDeadLetterQueuePolicy
     Properties:
       Name: !Sub '${ProjectName}-audit-archive-retention'
       Description: New AUDIT5Y, AUDIT10Y and errors/ objects of the audit archive -> retention state machine
