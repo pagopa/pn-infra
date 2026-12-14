@@ -10,6 +10,9 @@ Description: >
 Parameters:
   TemplateBucketBaseUrl:
     Type: String
+  LogRetention:
+    Type: Number
+    Description: CloudWatch retention in days for Firehose and Step Functions logs
   AlarmSNSTopicName:
     Type: String
   ProjectName:
@@ -462,6 +465,8 @@ Resources:
 
   ReplayLogGroup:
     Type: AWS::Logs::LogGroup
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
     Properties:
       LogGroupName: /aws/audit-archive/pn-audit-archive-reprocess
       KmsKeyId: !GetAtt AuditArchiveKmsKey.Arn
@@ -474,6 +479,8 @@ Resources:
 
   SyntheticTestLogGroup:
     Type: AWS::Logs::LogGroup
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
     Condition: CreateSyntheticTestLogGroupCondition
     Properties:
       LogGroupName: /aws/audit-archive/pn-audit-archive-test-sintetico
@@ -761,9 +768,11 @@ Resources:
 
   DeliveryStreamLogGroup:
     Type: AWS::Logs::LogGroup
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
     Properties:
       LogGroupName: !Sub '/aws/kinesisfirehose/${ProjectName}-audit-archive'
-      RetentionInDays: 120
+      RetentionInDays: !Ref LogRetention
       KmsKeyId: !GetAtt AuditArchiveKmsKey.Arn
 
   DeliveryStreamLogStream:
@@ -1020,9 +1029,11 @@ Resources:
   ###########################################################################
   RetentionStateMachineLogGroup:
     Type: AWS::Logs::LogGroup
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
     Properties:
       LogGroupName: !Sub '/aws/vendedlogs/states/${ProjectName}-audit-archive-retention'
-      RetentionInDays: 120
+      RetentionInDays: !Ref LogRetention
       KmsKeyId: !GetAtt AuditArchiveKmsKey.Arn
 
   RetentionStateMachineRole:
