@@ -34,11 +34,6 @@ Parameters:
     AllowedPattern: '^arn:[^:]+:sns:[^:]+:[0-9]{12}:.+$'
     ConstraintDescription: Must be a non-empty SNS topic ARN
     Description: SNS topic for warnings (failed conversions, throttling, records written to the error prefix)
-  InfraSecTopicArn:
-    Type: String
-    AllowedPattern: '^arn:[^:]+:sns:[^:]+:[0-9]{12}:.+$'
-    ConstraintDescription: Must be a non-empty SNS topic ARN
-    Description: SNS topic for audit archive KMS events
   AuditArchiveObjectLockMode:
     Type: String
     AllowedValues: [GOVERNANCE, COMPLIANCE]
@@ -164,6 +159,7 @@ Mappings:
     Standard: {BaseDays: '731', FiveDays: '1827', TenDays: '3653', Expire2Days: '737', Expire5Days: '1833', Expire10Days: '3660'}
 
 Conditions:
+  IsProduction: !Equals [!Ref EnvironmentType, prod]
   StandardRetention: !Equals [!Ref AuditArchiveRetentionProfile, STANDARD]
   CreateAccountPolicy: !Equals [!Ref AccountPolicyEnabled, 'true']
 
@@ -349,100 +345,36 @@ Resources:
               Bool:
                 'aws:SecureTransport': 'false'
 
-  AuditArchiveKmsProtectionDeadLetterQueue:
-    Type: AWS::CloudFormation::Stack
-    Properties:
-      TemplateURL: !Sub '${TemplateBucketBaseUrl}/fragments/sqs-queue.yaml'
-      Parameters:
-        QueueName: !Sub '${ProjectName}-audit-archive-kms-warning-dlq'
-        DelaySeconds: !Ref DlqDelaySeconds
-        MessageRetentionPeriod: !Ref DlqMessageRetentionPeriod
-        SqsManagedSseEnabled: !Ref DlqSqsManagedSseEnabled
-        HasDLQ: !Ref DlqHasDLQ
-        QueueHasAlarm: !Ref DlqQueueHasAlarm
-        MessageQueueThreshold: !Ref DlqMessageQueueThreshold
-        OncallDLQIncreasingLimitThreshold: !Ref DlqOncallIncreasingLimitThreshold
-        AlarmSNSTopicName: !Ref AlarmSNSTopicName
-
-  AuditArchiveKmsProtectionDeadLetterQueuePolicy:
-    Type: AWS::SQS::QueuePolicy
-    Properties:
-      Queues: [!GetAtt AuditArchiveKmsProtectionDeadLetterQueue.Outputs.QueueURL]
-      PolicyDocument:
-        Version: '2012-10-17'
-        Statement:
-          - Effect: Allow
-            Principal:
-              Service: events.amazonaws.com
-            Action: sqs:SendMessage
-            Resource: !GetAtt AuditArchiveKmsProtectionDeadLetterQueue.Outputs.QueueARN
-            Condition:
-              StringEquals:
-                'aws:SourceAccount': !Ref AWS::AccountId
-              ArnEquals:
-                'aws:SourceArn': !Sub 'arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:rule/${ProjectName}-audit-archive-kms-protection'
-
   AuditArchiveKmsProtectionRule:
     Type: AWS::Events::Rule
-    DependsOn: AuditArchiveKmsProtectionDeadLetterQueuePolicy
+    Condition: IsProduction
     Properties:
       Name: !Sub '${ProjectName}-audit-archive-kms-protection'
-      Description: Warn on DisableKey, ScheduleKeyDeletion, or PutKeyPolicy for the audit archive key
+      Description: Detect successful DisableKey and ScheduleKeyDeletion on the audit archive key
       State: ENABLED
       EventPattern:
         source: [aws.kms]
         detail-type: ['AWS API Call via CloudTrail']
         detail:
           eventSource: [kms.amazonaws.com]
-          eventName: [DisableKey, ScheduleKeyDeletion, PutKeyPolicy]
-          resources:
-            ARN: [!GetAtt AuditArchiveKmsKey.Arn]
-      Targets:
-        - Id: infra-sec-topic
-          Arn: !Ref InfraSecTopicArn
-          RetryPolicy:
-            MaximumRetryAttempts: 185
-            MaximumEventAgeInSeconds: 86400
-          DeadLetterConfig:
-            Arn: !GetAtt AuditArchiveKmsProtectionDeadLetterQueue.Outputs.QueueARN
-          InputTransformer:
-            InputPathsMap:
-              action: '$.detail.eventName'
-              user: '$.detail.userIdentity.principalId'
-              time: '$.time'
-              eventId: '$.detail.eventID'
-            InputTemplate: !Sub '"ALERT: Audit archive KMS request - Environment: ${EnvironmentType} - Key: ${AuditArchiveKmsKey.Arn} - Operation: <action> - User: <user> - Time: <time> - CloudTrail Event ID: <eventId> - ACTION REQUIRED: Verify authorization and key availability."'
+          eventName: [DisableKey, ScheduleKeyDeletion]
+          errorCode: [{exists: false}]
+          responseElements:
+            keyId: [!GetAtt AuditArchiveKmsKey.Arn]
 
-  AuditArchiveKmsProtectionNotificationFailedAlarm:
+  AuditArchiveKmsProtectionAlarm:
     Type: AWS::CloudWatch::Alarm
+    Condition: IsProduction
     Properties:
-      AlarmName: !Sub '${ProjectName}-audit-archive-kms-notification-failed-alarm'
-      AlarmDescription: EventBridge failed to publish an audit archive KMS event to InfraSec
+      AlarmName: !Sub 'oncall-${ProjectName}-audit-archive-kms-protection-alarm'
+      AlarmDescription: !Sub 'Audit archive key ${AuditArchiveKmsKey.Arn} disabled or scheduled for deletion. Check key state and Firehose delivery.'
       Namespace: AWS/Events
-      MetricName: FailedInvocations
+      MetricName: MatchedEvents
       Dimensions:
         - Name: RuleName
           Value: !Ref AuditArchiveKmsProtectionRule
       Statistic: Sum
-      Period: 300
-      EvaluationPeriods: 1
-      Threshold: 0
-      ComparisonOperator: GreaterThanThreshold
-      TreatMissingData: notBreaching
-      AlarmActions: [!Ref AlarmSNSTopicArn]
-
-  AuditArchiveKmsProtectionDlqDeliveryFailedAlarm:
-    Type: AWS::CloudWatch::Alarm
-    Properties:
-      AlarmName: !Sub '${ProjectName}-audit-archive-kms-dlq-delivery-failed-alarm'
-      AlarmDescription: EventBridge failed to write an audit archive KMS event to its DLQ
-      Namespace: AWS/Events
-      MetricName: InvocationsFailedToBeSentToDlq
-      Dimensions:
-        - Name: RuleName
-          Value: !Ref AuditArchiveKmsProtectionRule
-      Statistic: Sum
-      Period: 300
+      Period: 60
       EvaluationPeriods: 1
       Threshold: 0
       ComparisonOperator: GreaterThanThreshold

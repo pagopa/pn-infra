@@ -269,9 +269,7 @@ Resources:
     Condition: CreateAuditLogArchive
     DeletionPolicy: Retain
     UpdateReplacePolicy: Retain
-    DependsOn:
-      - CanPublishWarningSNSTopicPolicy
-      - CanPublishInfraSecTopicPolicy
+    DependsOn: CanPublishWarningSNSTopicPolicy
     Properties:
       TemplateURL: !Sub '${TemplateBucketBaseUrl}/fragments/audit-log-archive.yaml'
       Parameters:
@@ -296,7 +294,6 @@ Resources:
         ThrottledRecordsThreshold: !Ref AuditArchiveThrottledRecordsThreshold
         AlarmSNSTopicArn: !Ref AlarmSNSTopicArn
         WarningSNSTopicArn: !Ref WarningSNSTopic
-        InfraSecTopicArn: !Ref InfraSecTopic
 
   
   ### - S3 Bucket for logs storages
