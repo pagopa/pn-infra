@@ -772,18 +772,22 @@ Resources:
           PolicyDocument:
             Version: '2012-10-17'
             Statement:
-              - Sid: WriteArchive
+              - Sid: ArchiveBucketAccess
+                Effect: Allow
+                Action:
+                  - s3:GetBucketLocation
+                  - s3:ListBucket
+                  - s3:ListBucketMultipartUploads
+                Resource: !GetAtt AuditArchiveBucket.Arn
+              - Sid: ArchiveObjectAccess
                 Effect: Allow
                 Action:
                   - s3:AbortMultipartUpload
-                  - s3:GetBucketLocation
                   - s3:GetObject
-                  - s3:ListBucket
-                  - s3:ListBucketMultipartUploads
                   - s3:PutObject
                 Resource:
-                  - !GetAtt AuditArchiveBucket.Arn
-                  - !Sub '${AuditArchiveBucket.Arn}/*'
+                  - !Sub '${AuditArchiveBucket.Arn}/${DataPrefix}/*'
+                  - !Sub '${AuditArchiveBucket.Arn}/errors/*'
               - Sid: UseArchiveKey
                 Effect: Allow
                 Action:
@@ -1257,8 +1261,22 @@ Resources:
             Arn: !GetAtt WarningNotificationDeadLetterQueue.Outputs.QueueARN
           InputTransformer:
             InputPathsMap:
+              bucket: '$.detail.bucket.name'
+              key: '$.detail.object.key'
+              versionId: '$.detail.object.version-id'
+              time: '$.time'
               size: '$.detail.object.size'
-            InputTemplate: '{"eventType":"report","producer":"pn-audit-archive","title":"Audit record delivered to error prefix","data":{"metrics":{"bytes":<size>}}}'
+            InputTemplate: !Sub >-
+              {
+                "eventType":"report",
+                "producer":"pn-audit-archive",
+                "environment":"${EnvironmentType}",
+                "title":"Audit record delivered to error prefix",
+                "data":{
+                  "metrics":{"bytes":<size>},
+                  "details":{"bucket":"<bucket>","key":"<key>","versionId":"<versionId>","timestamp":"<time>"}
+                }
+              }
 
   LogsDeliveryErrorsAlarm:
     Type: AWS::CloudWatch::Alarm
@@ -1426,7 +1444,7 @@ Resources:
     Type: AWS::CloudWatch::Alarm
     Properties:
       AlarmName: !Sub '${ProjectName}-audit-archive-throttled-alarm'
-      AlarmDescription: "Direct PUT above the delivery stream quota (1 MiB/s). CloudWatch Logs retries; consider a quota increase."
+      AlarmDescription: "Firehose ingestion throttled due to delivery stream limits."
       Namespace: AWS/Firehose
       MetricName: ThrottledRecords
       Dimensions:
