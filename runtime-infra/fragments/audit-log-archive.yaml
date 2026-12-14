@@ -8,6 +8,10 @@ Description: >
   that extends Object Lock retention per tier, and the alarms.
 
 Parameters:
+  TemplateBucketBaseUrl:
+    Type: String
+  AlarmSNSTopicName:
+    Type: String
   ProjectName:
     Type: String
     Description: Project name identifier
@@ -98,6 +102,36 @@ Parameters:
     Default: 0
     MinValue: 0
     Description: Maximum throttled Firehose records per 5 minutes
+  DlqDelaySeconds:
+    Type: Number
+    Default: 5
+    MinValue: 0
+    MaxValue: 900
+  DlqMessageRetentionPeriod:
+    Type: Number
+    Default: 1209600
+    MinValue: 60
+    MaxValue: 1209600
+  DlqSqsManagedSseEnabled:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+  DlqHasDLQ:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+  DlqQueueHasAlarm:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+  DlqMessageQueueThreshold:
+    Type: Number
+    Default: 1
+    MinValue: 1
+  DlqOncallIncreasingLimitThreshold:
+    Type: Number
+    Default: 0
+    MinValue: 0
   AccountPolicyEnabled:
     Type: String
     Default: 'false'
@@ -320,16 +354,24 @@ Resources:
                 'aws:SecureTransport': 'false'
 
   AuditArchiveKmsProtectionDeadLetterQueue:
-    Type: AWS::SQS::Queue
+    Type: AWS::CloudFormation::Stack
     Properties:
-      QueueName: !Sub '${ProjectName}-audit-archive-kms-warning-dlq'
-      MessageRetentionPeriod: 1209600
-      SqsManagedSseEnabled: true
+      TemplateURL: !Sub '${TemplateBucketBaseUrl}/fragments/sqs-queue.yaml'
+      Parameters:
+        QueueName: !Sub '${ProjectName}-audit-archive-kms-warning-dlq'
+        DelaySeconds: !Ref DlqDelaySeconds
+        MessageRetentionPeriod: !Ref DlqMessageRetentionPeriod
+        SqsManagedSseEnabled: !Ref DlqSqsManagedSseEnabled
+        HasDLQ: !Ref DlqHasDLQ
+        QueueHasAlarm: !Ref DlqQueueHasAlarm
+        MessageQueueThreshold: !Ref DlqMessageQueueThreshold
+        OncallDLQIncreasingLimitThreshold: !Ref DlqOncallIncreasingLimitThreshold
+        AlarmSNSTopicName: !Ref AlarmSNSTopicName
 
   AuditArchiveKmsProtectionDeadLetterQueuePolicy:
     Type: AWS::SQS::QueuePolicy
     Properties:
-      Queues: [!Ref AuditArchiveKmsProtectionDeadLetterQueue]
+      Queues: [!GetAtt AuditArchiveKmsProtectionDeadLetterQueue.Outputs.QueueURL]
       PolicyDocument:
         Version: '2012-10-17'
         Statement:
@@ -337,7 +379,7 @@ Resources:
             Principal:
               Service: events.amazonaws.com
             Action: sqs:SendMessage
-            Resource: !GetAtt AuditArchiveKmsProtectionDeadLetterQueue.Arn
+            Resource: !GetAtt AuditArchiveKmsProtectionDeadLetterQueue.Outputs.QueueARN
             Condition:
               StringEquals:
                 'aws:SourceAccount': !Ref AWS::AccountId
@@ -366,7 +408,7 @@ Resources:
             MaximumRetryAttempts: 185
             MaximumEventAgeInSeconds: 86400
           DeadLetterConfig:
-            Arn: !GetAtt AuditArchiveKmsProtectionDeadLetterQueue.Arn
+            Arn: !GetAtt AuditArchiveKmsProtectionDeadLetterQueue.Outputs.QueueARN
           InputTransformer:
             InputPathsMap:
               action: '$.detail.eventName'
@@ -404,24 +446,6 @@ Resources:
         - Name: RuleName
           Value: !Ref AuditArchiveKmsProtectionRule
       Statistic: Sum
-      Period: 300
-      EvaluationPeriods: 1
-      Threshold: 0
-      ComparisonOperator: GreaterThanThreshold
-      TreatMissingData: notBreaching
-      AlarmActions: [!Ref AlarmSNSTopicArn]
-
-  AuditArchiveKmsProtectionDeadLetterAlarm:
-    Type: AWS::CloudWatch::Alarm
-    Properties:
-      AlarmName: !Sub '${ProjectName}-audit-archive-kms-warning-dlq-alarm'
-      AlarmDescription: An audit archive KMS protection event is waiting in the DLQ
-      Namespace: AWS/SQS
-      MetricName: ApproximateNumberOfMessagesVisible
-      Dimensions:
-        - Name: QueueName
-          Value: !GetAtt AuditArchiveKmsProtectionDeadLetterQueue.QueueName
-      Statistic: Maximum
       Period: 300
       EvaluationPeriods: 1
       Threshold: 0
@@ -1124,16 +1148,24 @@ Resources:
   # Events that EventBridge cannot deliver to the state machine within 24 hours land here,
   # so that no object silently keeps the default retention (alarm below).
   RetentionDeadLetterQueue:
-    Type: AWS::SQS::Queue
+    Type: AWS::CloudFormation::Stack
     Properties:
-      QueueName: !Sub '${ProjectName}-audit-archive-retention-dlq'
-      MessageRetentionPeriod: 1209600
-      SqsManagedSseEnabled: true
+      TemplateURL: !Sub '${TemplateBucketBaseUrl}/fragments/sqs-queue.yaml'
+      Parameters:
+        QueueName: !Sub '${ProjectName}-audit-archive-retention-dlq'
+        DelaySeconds: !Ref DlqDelaySeconds
+        MessageRetentionPeriod: !Ref DlqMessageRetentionPeriod
+        SqsManagedSseEnabled: !Ref DlqSqsManagedSseEnabled
+        HasDLQ: !Ref DlqHasDLQ
+        QueueHasAlarm: !Ref DlqQueueHasAlarm
+        MessageQueueThreshold: !Ref DlqMessageQueueThreshold
+        OncallDLQIncreasingLimitThreshold: !Ref DlqOncallIncreasingLimitThreshold
+        AlarmSNSTopicName: !Ref AlarmSNSTopicName
 
   RetentionDeadLetterQueuePolicy:
     Type: AWS::SQS::QueuePolicy
     Properties:
-      Queues: [!Ref RetentionDeadLetterQueue]
+      Queues: [!GetAtt RetentionDeadLetterQueue.Outputs.QueueURL]
       PolicyDocument:
         Version: '2012-10-17'
         Statement:
@@ -1141,7 +1173,7 @@ Resources:
             Principal:
               Service: events.amazonaws.com
             Action: sqs:SendMessage
-            Resource: !GetAtt RetentionDeadLetterQueue.Arn
+            Resource: !GetAtt RetentionDeadLetterQueue.Outputs.QueueARN
             Condition:
               ArnEquals:
                 'aws:SourceArn': !GetAtt RetentionRule.Arn
@@ -1171,7 +1203,7 @@ Resources:
             MaximumRetryAttempts: 185
             MaximumEventAgeInSeconds: 86400
           DeadLetterConfig:
-            Arn: !GetAtt RetentionDeadLetterQueue.Arn
+            Arn: !GetAtt RetentionDeadLetterQueue.Outputs.QueueARN
 
   ###  6. Alarms (AlarmSNSTopicArn) and warnings (WarningSNSTopicArn).         ###
   ###     Every file written to errors/ is notified by an EventBridge rule:    ###
@@ -1179,16 +1211,24 @@ Resources:
   ###     (de-aggregation over 500 events, metadata extraction).               ###
   ###########################################################################
   WarningNotificationDeadLetterQueue:
-    Type: AWS::SQS::Queue
+    Type: AWS::CloudFormation::Stack
     Properties:
-      QueueName: !Sub '${ProjectName}-audit-archive-warning-dlq'
-      MessageRetentionPeriod: 1209600
-      SqsManagedSseEnabled: true
+      TemplateURL: !Sub '${TemplateBucketBaseUrl}/fragments/sqs-queue.yaml'
+      Parameters:
+        QueueName: !Sub '${ProjectName}-audit-archive-warning-dlq'
+        DelaySeconds: !Ref DlqDelaySeconds
+        MessageRetentionPeriod: !Ref DlqMessageRetentionPeriod
+        SqsManagedSseEnabled: !Ref DlqSqsManagedSseEnabled
+        HasDLQ: !Ref DlqHasDLQ
+        QueueHasAlarm: !Ref DlqQueueHasAlarm
+        MessageQueueThreshold: !Ref DlqMessageQueueThreshold
+        OncallDLQIncreasingLimitThreshold: !Ref DlqOncallIncreasingLimitThreshold
+        AlarmSNSTopicName: !Ref AlarmSNSTopicName
 
   WarningNotificationDeadLetterQueuePolicy:
     Type: AWS::SQS::QueuePolicy
     Properties:
-      Queues: [!Ref WarningNotificationDeadLetterQueue]
+      Queues: [!GetAtt WarningNotificationDeadLetterQueue.Outputs.QueueURL]
       PolicyDocument:
         Version: '2012-10-17'
         Statement:
@@ -1196,7 +1236,7 @@ Resources:
             Principal:
               Service: events.amazonaws.com
             Action: sqs:SendMessage
-            Resource: !GetAtt WarningNotificationDeadLetterQueue.Arn
+            Resource: !GetAtt WarningNotificationDeadLetterQueue.Outputs.QueueARN
             Condition:
               ArnEquals:
                 'aws:SourceArn': !Sub 'arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:rule/${ProjectName}-audit-archive-errors'
@@ -1224,7 +1264,7 @@ Resources:
             MaximumRetryAttempts: 185
             MaximumEventAgeInSeconds: 86400
           DeadLetterConfig:
-            Arn: !GetAtt WarningNotificationDeadLetterQueue.Arn
+            Arn: !GetAtt WarningNotificationDeadLetterQueue.Outputs.QueueARN
           InputTransformer:
             InputPathsMap:
               size: '$.detail.object.size'
@@ -1355,24 +1395,6 @@ Resources:
       TreatMissingData: notBreaching
       AlarmActions: [!Ref AlarmSNSTopicArn]
 
-  WarningNotificationDeadLetterAlarm:
-    Type: AWS::CloudWatch::Alarm
-    Properties:
-      AlarmName: !Sub '${ProjectName}-audit-archive-warning-dlq-alarm'
-      AlarmDescription: An error-prefix notification is waiting in the DLQ
-      Namespace: AWS/SQS
-      MetricName: ApproximateNumberOfMessagesVisible
-      Dimensions:
-        - Name: QueueName
-          Value: !GetAtt WarningNotificationDeadLetterQueue.QueueName
-      Statistic: Maximum
-      Period: 300
-      EvaluationPeriods: 1
-      Threshold: 0
-      ComparisonOperator: GreaterThanThreshold
-      TreatMissingData: notBreaching
-      AlarmActions: [!Ref AlarmSNSTopicArn]
-
   DataFreshnessAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
@@ -1470,24 +1492,6 @@ Resources:
             Stat: Sum
             Period: 300
           ReturnData: false
-      EvaluationPeriods: 1
-      Threshold: 0
-      ComparisonOperator: GreaterThanThreshold
-      TreatMissingData: notBreaching
-      AlarmActions: [!Ref AlarmSNSTopicArn]
-
-  RetentionDeadLetterAlarm:
-    Type: AWS::CloudWatch::Alarm
-    Properties:
-      AlarmName: !Sub '${ProjectName}-audit-archive-retention-dlq-alarm'
-      AlarmDescription: Object Created events not delivered to the retention state machine within 24 hours
-      Namespace: AWS/SQS
-      MetricName: ApproximateNumberOfMessagesVisible
-      Dimensions:
-        - Name: QueueName
-          Value: !GetAtt RetentionDeadLetterQueue.QueueName
-      Statistic: Maximum
-      Period: 300
       EvaluationPeriods: 1
       Threshold: 0
       ComparisonOperator: GreaterThanThreshold
