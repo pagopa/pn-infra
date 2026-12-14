@@ -2,6 +2,7 @@ AWSTemplateFormatVersion: "2010-09-09"
 Description: "Infra storage resources"
 
 Parameters:
+  # Audit log archive
   AuditArchiveEnabled:
     Type: String
     Default: 'false'
@@ -21,6 +22,33 @@ Parameters:
     Type: String
     Default: GOVERNANCE
     AllowedValues: [GOVERNANCE, COMPLIANCE]
+  AuditArchiveHeartbeatEvaluationPeriods:
+    Type: Number
+    Default: 2
+    AllowedValues: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    Description: Consecutive 30-minute periods without S3 deliveries
+  AuditArchiveDataFreshnessThresholdSeconds:
+    Type: Number
+    Default: 1800
+    MinValue: 120
+    MaxValue: 3600
+    Description: Alarm threshold for the oldest record buffered by Firehose
+  AuditArchiveDataFreshnessEvaluationPeriods:
+    Type: Number
+    Default: 3
+    AllowedValues: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    Description: Consecutive 5-minute periods above the freshness threshold
+  AuditArchiveFailedConversionThreshold:
+    Type: Number
+    Default: 0
+    MinValue: 0
+    Description: Maximum failed Parquet conversions per 5 minutes
+  AuditArchiveThrottledRecordsThreshold:
+    Type: Number
+    Default: 0
+    MinValue: 0
+    Description: Maximum throttled Firehose records per 5 minutes
+
   EnvironmentType:
     Type: String
     Default: ''
@@ -221,6 +249,11 @@ Resources:
         AuditArchiveObjectLockMode: !Ref AuditArchiveObjectLockMode
         AuditArchiveRetentionProfile: !Ref AuditArchiveRetentionProfile
         AccountPolicyEnabled: !Ref AuditArchiveAccountPolicyEnabled
+        HeartbeatEvaluationPeriods: !Ref AuditArchiveHeartbeatEvaluationPeriods
+        DataFreshnessThresholdSeconds: !Ref AuditArchiveDataFreshnessThresholdSeconds
+        DataFreshnessEvaluationPeriods: !Ref AuditArchiveDataFreshnessEvaluationPeriods
+        FailedConversionThreshold: !Ref AuditArchiveFailedConversionThreshold
+        ThrottledRecordsThreshold: !Ref AuditArchiveThrottledRecordsThreshold
         AlarmSNSTopicArn: !Ref AlarmSNSTopicArn
         WarningSNSTopicArn: !Ref WarningSNSTopic
 

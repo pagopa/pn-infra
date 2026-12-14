@@ -67,12 +67,32 @@ Parameters:
     MinValue: 60
     MaxValue: 900
     Description: Firehose buffer interval, i.e. the maximum file frequency per partition
+  HeartbeatEvaluationPeriods:
+    Type: Number
+    Default: 2
+    AllowedValues: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    Description: Consecutive 30-minute periods without S3 deliveries
   DataFreshnessThresholdSeconds:
     Type: Number
     Default: 1800
     MinValue: 120
     MaxValue: 3600
     Description: Alarm threshold for the oldest record buffered by Firehose
+  DataFreshnessEvaluationPeriods:
+    Type: Number
+    Default: 3
+    AllowedValues: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    Description: Consecutive 5-minute periods above the freshness threshold
+  FailedConversionThreshold:
+    Type: Number
+    Default: 0
+    MinValue: 0
+    Description: Maximum failed Parquet conversions per 5 minutes
+  ThrottledRecordsThreshold:
+    Type: Number
+    Default: 0
+    MinValue: 0
+    Description: Maximum throttled Firehose records per 5 minutes
   AccountPolicyEnabled:
     Type: String
     Default: 'false'
@@ -1230,7 +1250,7 @@ Resources:
     Condition: CreateAccountPolicy
     Properties:
       AlarmName: !Sub '${ProjectName}-audit-archive-heartbeat-absent'
-      AlarmDescription: No audit records delivered to S3 for one hour
+      AlarmDescription: !Sub 'No audit records delivered to S3 for ${HeartbeatEvaluationPeriods} consecutive 30-minute periods'
       Metrics:
         - Id: filled
           Label: S3 delivery records with missing periods filled as zero
@@ -1247,8 +1267,8 @@ Resources:
                   Value: !Ref AuditDeliveryStream
             Period: 1800
             Stat: Sum
-      EvaluationPeriods: 2
-      DatapointsToAlarm: 2
+      EvaluationPeriods: !Ref HeartbeatEvaluationPeriods
+      DatapointsToAlarm: !Ref HeartbeatEvaluationPeriods
       Threshold: 1
       ComparisonOperator: LessThanThreshold
       TreatMissingData: breaching
@@ -1349,7 +1369,7 @@ Resources:
     Type: AWS::CloudWatch::Alarm
     Properties:
       AlarmName: !Sub '${ProjectName}-audit-archive-data-freshness'
-      AlarmDescription: The oldest record in the Firehose buffer is older than twice the delivery interval
+      AlarmDescription: !Sub 'Oldest Firehose record exceeds ${DataFreshnessThresholdSeconds} seconds for ${DataFreshnessEvaluationPeriods} consecutive 5-minute periods'
       Namespace: AWS/Firehose
       MetricName: DeliveryToS3.DataFreshness
       Dimensions:
@@ -1357,7 +1377,7 @@ Resources:
           Value: !Ref AuditDeliveryStream
       Statistic: Maximum
       Period: 300
-      EvaluationPeriods: 3
+      EvaluationPeriods: !Ref DataFreshnessEvaluationPeriods
       Threshold: !Ref DataFreshnessThresholdSeconds
       ComparisonOperator: GreaterThanThreshold
       TreatMissingData: notBreaching
@@ -1377,7 +1397,7 @@ Resources:
       Statistic: Sum
       Period: 300
       EvaluationPeriods: 1
-      Threshold: 0
+      Threshold: !Ref FailedConversionThreshold
       ComparisonOperator: GreaterThanThreshold
       TreatMissingData: notBreaching
       AlarmActions: [!Ref WarningSNSTopicArn]
@@ -1395,7 +1415,7 @@ Resources:
       Statistic: Sum
       Period: 300
       EvaluationPeriods: 1
-      Threshold: 0
+      Threshold: !Ref ThrottledRecordsThreshold
       ComparisonOperator: GreaterThanThreshold
       TreatMissingData: notBreaching
       AlarmActions: [!Ref WarningSNSTopicArn]
