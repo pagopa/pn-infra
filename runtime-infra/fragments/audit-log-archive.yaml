@@ -80,11 +80,6 @@ Parameters:
     MinValue: 60
     MaxValue: 900
     Description: Firehose buffer interval, i.e. the maximum file frequency per partition
-  HeartbeatEvaluationPeriods:
-    Type: Number
-    Default: 2
-    AllowedValues: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
-    Description: Consecutive 30-minute periods without S3 deliveries
   DataFreshnessThresholdSeconds:
     Type: Number
     Default: 1800
@@ -270,6 +265,7 @@ Resources:
       LifecycleConfiguration:
         Rules:
           - Id: AuditTransitionToGlacierIr
+            Prefix: !Sub '${DataPrefix}/'
             Status: !If [StandardRetention, Enabled, Disabled]
             Transitions:
               - StorageClass: GLACIER_IR
@@ -387,9 +383,9 @@ Resources:
     DeletionPolicy: Retain
     UpdateReplacePolicy: Retain
     Properties:
-      LogGroupName: /aws/audit-archive/pn-audit-archive-reprocess
+      LogGroupName: !Sub '/aws/audit-archive/${ProjectName}-audit-archive-reprocess'
       KmsKeyId: !GetAtt AuditArchiveKmsKey.Arn
-      RetentionInDays: 30
+      RetentionInDays: !Ref LogRetention
       Tags:
         - Key: Project
           Value: !Ref ProjectName
@@ -1100,6 +1096,8 @@ Resources:
             Action: sqs:SendMessage
             Resource: !GetAtt RetentionDeadLetterQueue.Outputs.QueueARN
             Condition:
+              StringEqualsIfExists:
+                'aws:SourceAccount': !Ref AWS::AccountId
               ArnEquals:
                 'aws:SourceArn': !Sub 'arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:rule/${ProjectName}-audit-archive-retention'
 
@@ -1164,6 +1162,8 @@ Resources:
             Action: sqs:SendMessage
             Resource: !GetAtt WarningNotificationDeadLetterQueue.Outputs.QueueARN
             Condition:
+              StringEqualsIfExists:
+                'aws:SourceAccount': !Ref AWS::AccountId
               ArnEquals:
                 'aws:SourceArn': !Sub 'arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:rule/${ProjectName}-audit-archive-errors'
 
@@ -1232,36 +1232,6 @@ Resources:
       ComparisonOperator: GreaterThanThreshold
       TreatMissingData: notBreaching
       AlarmActions: [!Ref AlarmSNSTopicArn]
-
-  ArchiveHeartbeatAlarm:
-    Type: AWS::CloudWatch::Alarm
-    Condition: CreateAccountPolicy
-    Properties:
-      AlarmName: !Sub '${ProjectName}-audit-archive-heartbeat-absent-alarm'
-      AlarmDescription: !Sub 'No audit records delivered to S3 for ${HeartbeatEvaluationPeriods} consecutive 30-minute periods'
-      Metrics:
-        - Id: filled
-          Label: S3 delivery records with missing periods filled as zero
-          Expression: FILL(m1, 0)
-          ReturnData: true
-        - Id: m1
-          ReturnData: false
-          MetricStat:
-            Metric:
-              Namespace: AWS/Firehose
-              MetricName: DeliveryToS3.Records
-              Dimensions:
-                - Name: DeliveryStreamName
-                  Value: !Ref AuditDeliveryStream
-            Period: 1800
-            Stat: Sum
-      EvaluationPeriods: !Ref HeartbeatEvaluationPeriods
-      DatapointsToAlarm: !Ref HeartbeatEvaluationPeriods
-      Threshold: 1
-      ComparisonOperator: LessThanThreshold
-      TreatMissingData: breaching
-      AlarmActions: [!Ref AlarmSNSTopicArn]
-      OKActions: [!Ref AlarmSNSTopicArn]
 
   RetentionRuleFailedInvocationsAlarm:
     Type: AWS::CloudWatch::Alarm

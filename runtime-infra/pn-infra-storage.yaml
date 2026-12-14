@@ -52,11 +52,6 @@ Parameters:
     MinValue: 60
     MaxValue: 900
     Description: Firehose buffering interval per partition in seconds
-  AuditArchiveHeartbeatEvaluationPeriods:
-    Type: Number
-    Default: 2
-    AllowedValues: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
-    Description: Consecutive 30-minute periods without S3 deliveries
   AuditArchiveDataFreshnessThresholdSeconds:
     Type: Number
     Default: 1800
@@ -287,7 +282,6 @@ Resources:
         DynamicPartitioningRetrySeconds: !Ref AuditArchiveDynamicPartitioningRetrySeconds
         BufferSizeMiB: !Ref AuditArchiveBufferSizeMiB
         BufferIntervalSeconds: !Ref AuditArchiveBufferIntervalSeconds
-        HeartbeatEvaluationPeriods: !Ref AuditArchiveHeartbeatEvaluationPeriods
         DataFreshnessThresholdSeconds: !Ref AuditArchiveDataFreshnessThresholdSeconds
         DataFreshnessEvaluationPeriods: !Ref AuditArchiveDataFreshnessEvaluationPeriods
         FailedConversionThreshold: !Ref AuditArchiveFailedConversionThreshold
