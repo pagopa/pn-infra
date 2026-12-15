@@ -22,6 +22,17 @@ Parameters:
     Type: String
     Default: GOVERNANCE
     AllowedValues: [GOVERNANCE, COMPLIANCE]
+  AuditArchiveGlacierEnabled:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Enable Glacier Instant Retrieval for audit files with STANDARD retention
+  AuditArchiveGlacierTransitionDays:
+    Type: Number
+    Default: 30
+    MinValue: 0
+    MaxValue: 736
+    Description: Days after object creation before transition to Glacier Instant Retrieval
   AuditArchiveMaximumFutureSkewSeconds:
     Type: Number
     Default: 300
@@ -276,6 +287,8 @@ Resources:
         BucketSuffix: !Ref BucketSuffix
         AuditArchiveObjectLockMode: !Ref AuditArchiveObjectLockMode
         AuditArchiveRetentionProfile: !Ref AuditArchiveRetentionProfile
+        GlacierEnabled: !Ref AuditArchiveGlacierEnabled
+        GlacierTransitionDays: !Ref AuditArchiveGlacierTransitionDays
         AccountPolicyEnabled: !Ref AuditArchiveAccountPolicyEnabled
         ProjectionStartDate: !Ref AuditArchiveProjectionStartDate
         MaximumFutureSkewSeconds: !Ref AuditArchiveMaximumFutureSkewSeconds

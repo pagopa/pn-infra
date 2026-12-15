@@ -40,6 +40,13 @@ Parameters:
   AuditArchiveRetentionProfile:
     Type: String
     AllowedValues: [SHORT_TERM, STANDARD]
+  GlacierEnabled:
+    Type: String
+    AllowedValues: ['true', 'false']
+  GlacierTransitionDays:
+    Type: Number
+    MinValue: 0
+    MaxValue: 736
   MaximumFutureSkewSeconds:
     Type: Number
     Default: 300
@@ -152,6 +159,11 @@ Rules:
     Assertions:
       - Assert: !Equals [!Ref AuditArchiveRetentionProfile, STANDARD]
         AssertDescription: Production requires STANDARD retention.
+  GlacierRequiresStandardRetention:
+    RuleCondition: !Equals [!Ref GlacierEnabled, 'true']
+    Assertions:
+      - Assert: !Equals [!Ref AuditArchiveRetentionProfile, STANDARD]
+        AssertDescription: Glacier Instant Retrieval requires STANDARD retention.
 
 Mappings:
   RetentionProfiles:
@@ -160,6 +172,7 @@ Mappings:
 
 Conditions:
   StandardRetention: !Equals [!Ref AuditArchiveRetentionProfile, STANDARD]
+  EnableGlacierTransition: !Equals [!Ref GlacierEnabled, 'true']
   CreateAccountPolicy: !Equals [!Ref AccountPolicyEnabled, 'true']
 
 Resources:
@@ -270,10 +283,10 @@ Resources:
         Rules:
           - Id: AuditTransitionToGlacierIr
             Prefix: !Sub '${DataPrefix}/'
-            Status: !If [StandardRetention, Enabled, Disabled]
+            Status: !If [EnableGlacierTransition, Enabled, Disabled]
             Transitions:
               - StorageClass: GLACIER_IR
-                TransitionInDays: 0
+                TransitionInDays: !Ref GlacierTransitionDays
           - Id: DeleteAudit2Y
             Status: Enabled
             Prefix: !Sub '${DataPrefix}/tier=AUDIT2Y/'
