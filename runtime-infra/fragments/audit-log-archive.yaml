@@ -559,7 +559,7 @@ Resources:
           - View: !Base64
               Fn::Sub: |
                 {
-                  "originalSql": "SELECT\n  coalesce(event_ts, \"time\") AS event_ts_raw,\n  CAST(try(from_iso8601_timestamp(coalesce(event_ts, \"time\"))) AS timestamp) AS event_time,\n  CASE WHEN name = 'AUDIT_LOG' THEN 'lambda' ELSE 'microservizio' END AS formato,\n  tier, dt, aud_type, uid, cx_type, cx_id, iun, recipient_id,\n  delegator_id, delegate_id, xpagopahelpduid,\n  nullif(mandateid, 'null') AS mandateid,\n  message, logger_name, level, trace_id, tags,\n  eventtime, eventname, bucketfilekey,\n  \"$path\" AS file_parquet\nFROM ${AuditDatabase}.${AuditTable}",
+                  "originalSql": "SELECT\n  coalesce(event_ts, \"time\") AS event_ts_raw,\n  CAST(try(from_iso8601_timestamp(coalesce(event_ts, \"time\"))) AS timestamp) AS event_time,\n  CASE WHEN name = 'AUDIT_LOG' THEN 'lambda' ELSE 'microservizio' END AS formato,\n  tier, dt, aud_type, uid, cx_type, cx_id, iun, recipient_id,\n  delegator_id, delegate_id, xpagopahelpduid,\n  nullif(mandateid, 'null') AS mandateid,\n  coalesce(message, msg) AS message, logger_name, level, trace_id, tags,\n  eventtime, eventname, bucketfilekey,\n  \"$path\" AS file_parquet\nFROM ${AuditDatabase}.${AuditTable}",
                   "catalog": "awsdatacatalog",
                   "schema": "${AuditDatabase}",
                   "columns": [
