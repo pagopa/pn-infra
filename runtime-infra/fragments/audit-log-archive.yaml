@@ -154,7 +154,6 @@ Mappings:
     Standard: {BaseDays: '731', FiveDays: '1827', TenDays: '3653', Expire2Days: '737', Expire5Days: '1833', Expire10Days: '3660'}
 
 Conditions:
-  IsProduction: !Equals [!Ref EnvironmentType, prod]
   StandardRetention: !Equals [!Ref AuditArchiveRetentionProfile, STANDARD]
   CreateAccountPolicy: !Equals [!Ref AccountPolicyEnabled, 'true']
 
@@ -343,7 +342,6 @@ Resources:
 
   AuditArchiveKmsProtectionRule:
     Type: AWS::Events::Rule
-    Condition: IsProduction
     Properties:
       Name: !Sub '${ProjectName}-audit-archive-kms-protection'
       Description: Detect successful DisableKey and ScheduleKeyDeletion on the audit archive key
@@ -360,7 +358,6 @@ Resources:
 
   AuditArchiveKmsProtectionAlarm:
     Type: AWS::CloudWatch::Alarm
-    Condition: IsProduction
     Properties:
       AlarmName: !Sub 'oncall-${ProjectName}-audit-archive-kms-protection-alarm'
       AlarmDescription: !Sub 'Audit archive key ${AuditArchiveKmsKey.Arn} disabled or scheduled for deletion. Check key state and Firehose delivery.'
@@ -801,8 +798,7 @@ Resources:
               Parameters:
                 - ParameterName: SubRecordType
                   ParameterValue: DELIMITED
-                # "Cg==" is "\n" in base64. Documented limit: 500 sub-records per record;
-                # a larger record goes to the error prefix as a whole.
+                # Base64-encoded newline
                 - ParameterName: Delimiter
                   ParameterValue: Cg==
             - Type: MetadataExtraction
@@ -979,9 +975,13 @@ Resources:
                   - logs:PutResourcePolicy
                   - logs:DescribeResourcePolicies
                   - logs:DescribeLogGroups
+                Resource: '*'
+              - Sid: WriteExecutionLogs
+                Effect: Allow
+                Action:
                   - logs:PutLogEvents
                   - logs:CreateLogStream
-                Resource: '*'
+                Resource: !GetAtt RetentionStateMachineLogGroup.Arn
 
   RetentionStateMachine:
     Type: AWS::StepFunctions::StateMachine
