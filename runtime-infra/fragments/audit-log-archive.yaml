@@ -147,10 +147,15 @@ Rules:
     Assertions:
       - Assert: !Equals [!Ref EnvironmentType, prod]
         AssertDescription: STANDARD retention is only available in production.
+  ProductionRequiresStandardRetention:
+    RuleCondition: !Equals [!Ref EnvironmentType, prod]
+    Assertions:
+      - Assert: !Equals [!Ref AuditArchiveRetentionProfile, STANDARD]
+        AssertDescription: Production requires STANDARD retention.
 
 Mappings:
   RetentionProfiles:
-    ShortTerm: {BaseDays: '1', FiveDays: '2', TenDays: '3', Expire2Days: '2', Expire5Days: '3', Expire10Days: '4'}
+    ShortTerm: {BaseDays: '1', FiveDays: '2', TenDays: '3', Expire2Days: '30', Expire5Days: '30', Expire10Days: '30'}
     Standard: {BaseDays: '731', FiveDays: '1827', TenDays: '3653', Expire2Days: '737', Expire5Days: '1833', Expire10Days: '3660'}
 
 Conditions:
