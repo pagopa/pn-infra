@@ -34,6 +34,9 @@ Parameters:
     AllowedPattern: '^arn:[^:]+:sns:[^:]+:[0-9]{12}:.+$'
     ConstraintDescription: Must be a non-empty SNS topic ARN
     Description: SNS topic for warnings (failed conversions, throttling, records written to the error prefix)
+  AuditArchiveObjectLockEnabled:
+    Type: String
+    AllowedValues: ['true', 'false']
   AuditArchiveObjectLockMode:
     Type: String
     AllowedValues: [GOVERNANCE, COMPLIANCE]
@@ -159,6 +162,11 @@ Rules:
     Assertions:
       - Assert: !Equals [!Ref AuditArchiveRetentionProfile, STANDARD]
         AssertDescription: Production requires STANDARD retention.
+  ProductionRequiresObjectLock:
+    RuleCondition: !Equals [!Ref EnvironmentType, prod]
+    Assertions:
+      - Assert: !Equals [!Ref AuditArchiveObjectLockEnabled, 'true']
+        AssertDescription: Production requires S3 Object Lock.
   GlacierRequiresStandardRetention:
     RuleCondition: !Equals [!Ref GlacierEnabled, 'true']
     Assertions:
@@ -171,6 +179,7 @@ Mappings:
     Standard: {BaseDays: '731', FiveDays: '1827', TenDays: '3653', Expire2Days: '737', Expire5Days: '1833', Expire10Days: '3660'}
 
 Conditions:
+  EnableObjectLock: !Equals [!Ref AuditArchiveObjectLockEnabled, 'true']
   StandardRetention: !Equals [!Ref AuditArchiveRetentionProfile, STANDARD]
   EnableGlacierTransition: !Equals [!Ref GlacierEnabled, 'true']
   CreateAccountPolicy: !Equals [!Ref AccountPolicyEnabled, 'true']
@@ -263,14 +272,16 @@ Resources:
       OwnershipControls:
         Rules:
           - ObjectOwnership: BucketOwnerEnforced
-      ObjectLockEnabled: true
-      ObjectLockConfiguration:
-        ObjectLockEnabled: Enabled
-        Rule:
-          DefaultRetention:
-            Mode: !Ref AuditArchiveObjectLockMode
-            Days: !If [StandardRetention, !Ref AWS::NoValue, !FindInMap [RetentionProfiles, ShortTerm, BaseDays]]
-            Years: !If [StandardRetention, 2, !Ref AWS::NoValue]
+      ObjectLockEnabled: !If [EnableObjectLock, true, !Ref AWS::NoValue]
+      ObjectLockConfiguration: !If
+        - EnableObjectLock
+        - ObjectLockEnabled: Enabled
+          Rule:
+            DefaultRetention:
+              Mode: !Ref AuditArchiveObjectLockMode
+              Days: !If [StandardRetention, !Ref AWS::NoValue, !FindInMap [RetentionProfiles, ShortTerm, BaseDays]]
+              Years: !If [StandardRetention, 2, !Ref AWS::NoValue]
+        - !Ref AWS::NoValue
       # "Object Created" events to EventBridge: trigger of the retention state machine
       # and of the error-prefix notification in this fragment.
       NotificationConfiguration:
@@ -340,13 +351,16 @@ Resources:
             Condition:
               ArnNotLike:
                 'aws:PrincipalArn': !GetAtt DeliveryStreamRole.Arn
-          - Sid: DenyDeletes
-            Effect: Deny
-            Principal: '*'
-            Action:
-              - s3:DeleteObject
-              - s3:DeleteObjectVersion
-            Resource: !Sub '${AuditArchiveBucket.Arn}/*'
+          - !If
+            - EnableObjectLock
+            - Sid: DenyDeletes
+              Effect: Deny
+              Principal: '*'
+              Action:
+                - s3:DeleteObject
+                - s3:DeleteObjectVersion
+              Resource: !Sub '${AuditArchiveBucket.Arn}/*'
+            - !Ref AWS::NoValue
           - Sid: DenyInsecureTransport
             Effect: Deny
             Principal: '*'
@@ -1125,7 +1139,7 @@ Resources:
     Properties:
       Name: !Sub '${ProjectName}-audit-archive-retention'
       Description: New AUDIT5Y, AUDIT10Y and errors/ objects of the audit archive -> retention state machine
-      State: ENABLED
+      State: !If [EnableObjectLock, ENABLED, DISABLED]
       EventPattern:
         source: [aws.s3]
         detail-type: ['Object Created']

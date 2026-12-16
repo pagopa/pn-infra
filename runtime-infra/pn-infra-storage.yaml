@@ -18,6 +18,11 @@ Parameters:
     Default: ''
     AllowedValues: ['', SHORT_TERM, STANDARD]
     Description: Required on provisioning. Choose the retention profile explicitly.
+  AuditArchiveObjectLockEnabled:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Enable S3 Object Lock and deny deletes. Cannot be disabled once enabled.
   AuditArchiveObjectLockMode:
     Type: String
     Default: GOVERNANCE
@@ -285,6 +290,7 @@ Resources:
         ProjectName: !Ref ProjectName
         EnvironmentType: !Ref EnvironmentType
         BucketSuffix: !Ref BucketSuffix
+        AuditArchiveObjectLockEnabled: !Ref AuditArchiveObjectLockEnabled
         AuditArchiveObjectLockMode: !Ref AuditArchiveObjectLockMode
         AuditArchiveRetentionProfile: !Ref AuditArchiveRetentionProfile
         GlacierEnabled: !Ref AuditArchiveGlacierEnabled
