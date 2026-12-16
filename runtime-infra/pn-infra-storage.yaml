@@ -2,6 +2,99 @@ AWSTemplateFormatVersion: "2010-09-09"
 Description: "Infra storage resources"
 
 Parameters:
+  # Audit log archive
+  AuditArchiveEnabled:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Provision the audit archive. Never disable a provisioned archive to pause ingestion.
+  AuditArchiveAccountPolicyEnabled:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Start or pause new deliveries through the CloudWatch account subscription.
+  AuditArchiveRetentionProfile:
+    Type: String
+    Default: ''
+    AllowedValues: ['', SHORT_TERM, STANDARD]
+    Description: Required on provisioning. Choose the retention profile explicitly.
+  AuditArchiveObjectLockEnabled:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Enable S3 Object Lock and deny deletes. Cannot be disabled once enabled.
+  AuditArchiveObjectLockMode:
+    Type: String
+    Default: GOVERNANCE
+    AllowedValues: [GOVERNANCE, COMPLIANCE]
+  AuditArchiveGlacierEnabled:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Enable Glacier Instant Retrieval for audit files with STANDARD retention
+  AuditArchiveGlacierTransitionDays:
+    Type: Number
+    Default: 30
+    MinValue: 0
+    MaxValue: 736
+    Description: Days after object creation before transition to Glacier Instant Retrieval
+  AuditArchiveMaximumFutureSkewSeconds:
+    Type: Number
+    Default: 300
+    MinValue: 0
+    MaxValue: 900
+    Description: Maximum future clock skew accepted for audit timestamps
+  AuditArchiveProjectionStartDate:
+    Type: String
+    Default: '2026-01-01'
+    AllowedPattern: '^(?:(?:[0-9]{4}-(?:01|03|05|07|08|10|12)-(?:0[1-9]|[12][0-9]|3[01]))|(?:[0-9]{4}-(?:04|06|09|11)-(?:0[1-9]|[12][0-9]|30))|(?:[0-9]{4}-02-(?:0[1-9]|1[0-9]|2[0-8]))|(?:(?:(?:[0-9]{2}(?:0[48]|[2468][048]|[13579][26]))|(?:(?:[13579][26]|[2468][048])00))-02-29))$'
+    ConstraintDescription: Must be a valid Gregorian date in yyyy-MM-dd format
+    Description: First accepted event date and first date of the dt partition projection
+  AuditArchiveDynamicPartitioningRetrySeconds:
+    Type: Number
+    Default: 300
+    MinValue: 0
+    MaxValue: 7200
+    Description: Firehose retry duration for dynamic partitioning in seconds
+  AuditArchiveBufferSizeMiB:
+    Type: Number
+    Default: 128
+    MinValue: 64
+    MaxValue: 128
+    Description: Firehose buffer size per partition in MiB
+  AuditArchiveBufferIntervalSeconds:
+    Type: Number
+    Default: 900
+    MinValue: 60
+    MaxValue: 900
+    Description: Firehose buffering interval per partition in seconds
+  AuditArchiveDataFreshnessThresholdSeconds:
+    Type: Number
+    Default: 1800
+    MinValue: 120
+    MaxValue: 3600
+    Description: Alarm threshold for the oldest record buffered by Firehose
+  AuditArchiveDataFreshnessEvaluationPeriods:
+    Type: Number
+    Default: 3
+    AllowedValues: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    Description: Consecutive 5-minute periods above the freshness threshold
+  AuditArchiveFailedConversionThreshold:
+    Type: Number
+    Default: 0
+    MinValue: 0
+    Description: Maximum failed Parquet conversions per 5 minutes
+  AuditArchiveThrottledRecordsThreshold:
+    Type: Number
+    Default: 0
+    MinValue: 0
+    Description: Maximum throttled Firehose records per 5 minutes
+
+  EnvironmentType:
+    Type: String
+    Default: ''
+    Description: Execution environment supplied by the CORE Terraform outputs. Required for the audit archive.
+
   
   ProjectName:
     Type: String
@@ -150,7 +243,25 @@ Parameters:
     Default: '-'
     Description: AWS AccountId of the confidential info account in same environment
 
+Rules:
+  IngestionRequiresAuditArchive:
+    RuleCondition: !Equals [!Ref AuditArchiveAccountPolicyEnabled, 'true']
+    Assertions:
+      - Assert: !Equals [!Ref AuditArchiveEnabled, 'true']
+        AssertDescription: Ingestion requires a provisioned archive.
+  AuditArchiveProvisioningInputs:
+    RuleCondition: !Equals [!Ref AuditArchiveEnabled, 'true']
+    Assertions:
+      - Assert: !Not [!Equals [!Ref BucketSuffix, '']]
+        AssertDescription: The archive requires a storage bucket suffix.
+      - Assert:
+          Fn::Contains: [[dev, test, uat, hotfix, prod], !Ref EnvironmentType]
+        AssertDescription: The archive requires a supported CORE execution environment.
+      - Assert: !Not [!Equals [!Ref AuditArchiveRetentionProfile, '']]
+        AssertDescription: Choose SHORT_TERM or STANDARD when provisioning.
+
 Conditions:
+  CreateAuditLogArchive: !Equals [!Ref AuditArchiveEnabled, 'true']
   MakeBucketCondition: !Not [ !Equals [ !Ref BucketSuffix, '' ]]
 
   ActivateSafeStorageCondition: !And [ !Condition MakeBucketCondition, !Condition HasConfidentialInfoAccountId]
@@ -164,6 +275,39 @@ Conditions:
   HasDataLakeAccountId2: !And [ !Not [ !Equals [ !Ref DataLakeAccountId2, '-' ] ], !Not [ !Equals [ !Ref DataLakeAccountId2, '' ] ] ]
 
 Resources:
+  AuditLogArchive:
+    Type: AWS::CloudFormation::Stack
+    Condition: CreateAuditLogArchive
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    DependsOn: CanPublishWarningSNSTopicPolicy
+    Properties:
+      TemplateURL: !Sub '${TemplateBucketBaseUrl}/fragments/audit-log-archive.yaml'
+      Parameters:
+        TemplateBucketBaseUrl: !Ref TemplateBucketBaseUrl
+        LogRetention: !Ref LogRetention
+        AlarmSNSTopicName: !Ref AlarmSNSTopicName
+        ProjectName: !Ref ProjectName
+        EnvironmentType: !Ref EnvironmentType
+        BucketSuffix: !Ref BucketSuffix
+        AuditArchiveObjectLockEnabled: !Ref AuditArchiveObjectLockEnabled
+        AuditArchiveObjectLockMode: !Ref AuditArchiveObjectLockMode
+        AuditArchiveRetentionProfile: !Ref AuditArchiveRetentionProfile
+        GlacierEnabled: !Ref AuditArchiveGlacierEnabled
+        GlacierTransitionDays: !Ref AuditArchiveGlacierTransitionDays
+        AccountPolicyEnabled: !Ref AuditArchiveAccountPolicyEnabled
+        ProjectionStartDate: !Ref AuditArchiveProjectionStartDate
+        MaximumFutureSkewSeconds: !Ref AuditArchiveMaximumFutureSkewSeconds
+        DynamicPartitioningRetrySeconds: !Ref AuditArchiveDynamicPartitioningRetrySeconds
+        BufferSizeMiB: !Ref AuditArchiveBufferSizeMiB
+        BufferIntervalSeconds: !Ref AuditArchiveBufferIntervalSeconds
+        DataFreshnessThresholdSeconds: !Ref AuditArchiveDataFreshnessThresholdSeconds
+        DataFreshnessEvaluationPeriods: !Ref AuditArchiveDataFreshnessEvaluationPeriods
+        FailedConversionThreshold: !Ref AuditArchiveFailedConversionThreshold
+        ThrottledRecordsThreshold: !Ref AuditArchiveThrottledRecordsThreshold
+        AlarmSNSTopicArn: !Ref AlarmSNSTopicArn
+        WarningSNSTopicArn: !Ref WarningSNSTopic
+
   
   ### - S3 Bucket for logs storages
   ###########################################
