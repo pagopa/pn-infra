@@ -1,4 +1,5 @@
 import re
+from datetime import datetime, timezone
 
 from processor.ddb_utils import (
     get_image,
@@ -41,6 +42,7 @@ def _check_starts_with_any(image, rule):
         and value.startswith(tuple(prefixes))
     )
 
+
 def _check_not_starts_with_any(image, rule):
     value = get_value(image, rule.get("field"))
     prefixes = rule.get("values", [])
@@ -50,6 +52,7 @@ def _check_not_starts_with_any(image, rule):
         and bool(prefixes)
         and not value.startswith(tuple(prefixes))
     )
+
 
 def _check_allowed_values(image, rule):
     value = get_value(image, rule.get("field"))
@@ -68,6 +71,93 @@ def _check_matches_regex(image, rule):
     )
 
 
+def _parse_timestamp(value):
+    if not isinstance(value, str):
+        return None
+
+    try:
+        timestamp = datetime.fromisoformat(
+            value.replace("Z", "+00:00")
+        )
+
+        if timestamp.tzinfo is None:
+            return None
+
+        return timestamp.astimezone(timezone.utc)
+
+    except ValueError:
+        return None
+
+
+def _check_compare_timestamps(image, rule):
+    left_value = get_value(image, rule.get("leftField"))
+    right_value = get_value(image, rule.get("rightField"))
+
+    left_timestamp = _parse_timestamp(left_value)
+    right_timestamp = _parse_timestamp(right_value)
+
+    if left_timestamp is None or right_timestamp is None:
+        return False
+
+    operator = rule.get("operator")
+
+    if operator == "gt":
+        return left_timestamp > right_timestamp
+
+    if operator == "gte":
+        return left_timestamp >= right_timestamp
+
+    if operator == "lt":
+        return left_timestamp < right_timestamp
+
+    if operator == "lte":
+        return left_timestamp <= right_timestamp
+
+    if operator == "eq":
+        return left_timestamp == right_timestamp
+
+    raise ValueError(
+        f"Unsupported timestamp comparison operator: {operator}"
+    )
+
+
+def _check_allowed_field_pairs(image, rule):
+    fields = rule.get("fields", [])
+    allowed_pairs = rule.get("values", [])
+
+    if len(fields) != 2 or not allowed_pairs:
+        return False
+
+    values = tuple(
+        get_value(image, field_name)
+        for field_name in fields
+    )
+
+    if any(value is None for value in values):
+        return False
+
+    return any(
+        isinstance(pair, (list, tuple))
+        and len(pair) == 2
+        and values == tuple(pair)
+        for pair in allowed_pairs
+    )
+
+
+def _check_non_empty_list(image, rule):
+    value = get_value(image, rule.get("field"))
+
+    if not isinstance(value, list):
+        return False
+
+    return any(
+        isinstance(item, dict)
+        and isinstance(item.get("S"), str)
+        and bool(item["S"].strip())
+        for item in value
+    )
+
+
 CHECK_HANDLERS = {
     "required": _check_required,
     "not_null": _check_not_null,
@@ -76,6 +166,9 @@ CHECK_HANDLERS = {
     "not_starts_with_any": _check_not_starts_with_any,
     "allowed_values": _check_allowed_values,
     "matches_regex": _check_matches_regex,
+    "compare_timestamps": _check_compare_timestamps,
+    "allowed_field_pairs": _check_allowed_field_pairs,
+    "non_empty_list": _check_non_empty_list,
 }
 
 
