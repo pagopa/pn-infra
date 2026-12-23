@@ -375,3 +375,143 @@ def test_execute_dq_reports_missing_image_as_missing_source():
     result = execute_dq(payload={"dynamodb": {}}, config=_synthetic_config())
 
     assert result["imageSource"] == "Missing"
+
+
+# Verify timestamp comparisons, including invalid, missing and timezone-aware values.
+@pytest.mark.parametrize(
+    "left,right,operator,expected",
+    [
+        pytest.param(
+            "2026-12-22T22:59:59Z",
+            "2026-08-22T22:00:00Z",
+            "gt",
+            True,
+            id="timestamp-greater-than",
+        ),
+        pytest.param(
+            "2026-08-22T22:00:00Z",
+            "2026-12-22T22:59:59Z",
+            "gt",
+            False,
+            id="timestamp-less-than",
+        ),
+        pytest.param(
+            "2026-08-22T22:00:00Z",
+            "2026-08-22T22:00:00Z",
+            "gt",
+            False,
+            id="timestamp-equal-not-greater",
+        ),
+        pytest.param(
+            "2026-12-22T23:00:00+01:00",
+            "2026-12-22T22:00:00Z",
+            "eq",
+            True,
+            id="timestamp-timezone-normalization",
+        ),
+        pytest.param(
+            "invalid-date",
+            "2026-08-22T22:00:00Z",
+            "gt",
+            False,
+            id="timestamp-invalid-format",
+        ),
+        pytest.param(
+            None,
+            "2026-08-22T22:00:00Z",
+            "gt",
+            False,
+            id="timestamp-null",
+        ),
+    ],
+)
+def test_compare_timestamps(left, right, operator, expected):
+    image = {
+        "d_validto": _field(left) if left is not None else {"NULL": True},
+        "d_validfrom": _field(right),
+    }
+
+    rule = {
+        "type": "compare_timestamps",
+        "leftField": "d_validto",
+        "rightField": "d_validfrom",
+        "operator": operator,
+    }
+
+    assert execute_rule(image, rule) is expected
+
+
+# Verify that only configured workflow and channel combinations are accepted.
+@pytest.mark.parametrize(
+    "workflow,channel,expected",
+    [
+        pytest.param("STANDARD", "WEB", True, id="standard-web"),
+        pytest.param("STANDARD", "B2BPG", True, id="standard-b2bpg"),
+        pytest.param("REVERSE", "B2BPG", True, id="reverse-b2bpg"),
+        pytest.param("CIE", "IO", True, id="cie-io"),
+        pytest.param("CIE", "WEB", False, id="invalid-combination"),
+        pytest.param(None, "WEB", False, id="missing-workflow"),
+    ],
+)
+def test_allowed_field_pairs(workflow, channel, expected):
+    image = {
+        "s_workflowtype": (
+            _field(workflow) if workflow is not None else {"NULL": True}
+        ),
+        "s_srcchannel": _field(channel),
+    }
+
+    rule = {
+        "type": "allowed_field_pairs",
+        "fields": ["s_workflowtype", "s_srcchannel"],
+        "values": [
+            ["STANDARD", "WEB"],
+            ["STANDARD", "B2BPG"],
+            ["REVERSE", "B2BPG"],
+            ["CIE", "IO"],
+        ],
+    }
+
+    assert execute_rule(image, rule) is expected
+
+
+# Verify that DynamoDB lists contain at least one non-empty string.
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        pytest.param(
+            {"L": [{"S": "LNWV-GRMV-KPWV-202503-W-1"}]},
+            True,
+            id="list-with-value",
+        ),
+        pytest.param(
+            {"L": []},
+            False,
+            id="empty-list",
+        ),
+        pytest.param(
+            {"NULL": True},
+            False,
+            id="null-list",
+        ),
+        pytest.param(
+            {"L": [{"S": ""}]},
+            False,
+            id="empty-string",
+        ),
+        pytest.param(
+            {"L": [{"NULL": True}]},
+            False,
+            id="null-element",
+        ),
+    ],
+)
+def test_non_empty_list(value, expected):
+    image = {"a_iuns": value}
+
+    rule = {
+        "type": "non_empty_list",
+        "field": "a_iuns",
+    }
+
+    assert execute_rule(image, rule) is expected
